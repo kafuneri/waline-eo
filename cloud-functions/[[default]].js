@@ -53,30 +53,17 @@ function normalizeRequestHeaders(req) {
   }
 }
 
-function redactMessage(input) {
-  return String(input || '')
-    .replace(/([a-z][a-z0-9+.-]*:\/\/)[^@\s/]+@/gi, '$1***@')
-    .replace(/(password|token|secret|pass|key)\s*[:=]\s*\S+/gi, '$1=***')
-    .slice(0, 500);
-}
-
-function getWalineHandler(ctxEnv, setStage = () => {}) {
-  setStage('sync-env');
+function getWalineHandler(ctxEnv) {
   syncContextEnv(ctxEnv);
 
   if (!walineHandler) {
-    setStage('resolve-waline');
     const rootRequire = createRequire(import.meta.url);
     const walinePkgPath = rootRequire.resolve('@waline/vercel/package.json');
     const walineRequire = createRequire(walinePkgPath);
 
-    setStage('patch-ip2region');
     patchIp2RegionIPv4Only(walineRequire);
 
-    setStage('require-waline');
     const Application = rootRequire('@waline/vercel');
-
-    setStage('init-waline');
     walineHandler = Application({
       plugins: [],
       postSave,
@@ -88,40 +75,14 @@ function getWalineHandler(ctxEnv, setStage = () => {}) {
 }
 
 app.use(async (req, res, next) => {
-  let stage = 'normalize';
   try {
     normalizeRequestHeaders(req);
-    const handler = getWalineHandler(req.context?.env, (nextStage) => {
-      stage = nextStage;
-    });
-    stage = 'handle-request';
+    const handler = getWalineHandler(req.context?.env);
     await handler(req, res);
   } catch (err) {
     console.error('[waline-eo] unhandled error:', err);
     if (!res.headersSent) {
-      res.status(500).json({
-        errno: 500,
-        errmsg: 'Internal Server Error',
-        diag: {
-          stage,
-          node: process.version,
-          v8: process.versions?.v8 || null,
-          cwd: process.cwd(),
-          hasCtxEnv: Boolean(req.context?.env && Object.keys(req.context.env).length),
-          hasPgDb: Boolean(process.env.POSTGRES_DATABASE || process.env.PG_DB),
-          hasPgHost: Boolean(process.env.POSTGRES_HOST || process.env.PG_HOST),
-          hasMarkdownTex: process.env.MARKDOWN_TEX || null,
-          errName: err?.name || null,
-          errCode: err?.code || null,
-          errMessage: redactMessage(err?.message || err),
-          stackTop: redactMessage(
-            String(err?.stack || '')
-              .split('\n')
-              .slice(0, 8)
-              .join('\n'),
-          ),
-        },
-      });
+      res.status(500).json({ errno: 500, errmsg: 'Internal Server Error' });
     } else {
       next(err);
     }
