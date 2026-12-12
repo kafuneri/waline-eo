@@ -1,12 +1,28 @@
 {
   "name": "waline-eo",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "private": true,
   "type": "module",
   "scripts": {
-    "validate": "edgeone validate"
+    "postinstall": "node scripts/prune-deps.mjs",
+    "build": "node scripts/prune-deps.mjs",
+    "validate": "PAGES_SOURCE=skills edgeone validate",
+    "makers:build": "PAGES_SOURCE=skills edgeone makers build"
   },
   "dependencies": {
+    "@waline/vercel": "^1.43.9",
     "express": "^5.1.0"
+  },
+  "overrides": {
+    "leancloud-storage": "file:./stubs/noop-empty",
+    "@cloudbase/node-sdk": "file:./stubs/noop-cloudbase",
+    "think-model-sqlite": "file:./stubs/noop-class",
+    "think-mongo": "file:./stubs/noop-mongo",
+    "think-model-mysql": "file:./stubs/noop-class",
+    "think-model-mysql2": "file:./stubs/noop-class",
+    "@mathjax/src": "file:./stubs/noop-empty",
+    "@mathjax/mathjax-tex-font": "file:./stubs/noop-empty",
+    "@mathjax/mathjax-newcm-font": "file:./stubs/noop-empty",
+    "@mdit/plugin-mathjax": "file:./stubs/noop-empty"
   }
 }

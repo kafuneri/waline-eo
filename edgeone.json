@@ -1,7 +1,10 @@
 {
+  "installCommand": "npm install --no-audit --no-fund",
+  "buildCommand": "npm run build",
   "outputDirectory": "./public",
   "nodeVersion": "24.11.0",
   "cloudFunctions": {
+    "externalNodeModules": ["@waline/vercel"],
     "maxDuration": 30
   }
 }
