@@ -1,0 +1,7 @@
+{
+  "outputDirectory": "./public",
+  "nodeVersion": "24.11.0",
+  "cloudFunctions": {
+    "maxDuration": 30
+  }
+}
