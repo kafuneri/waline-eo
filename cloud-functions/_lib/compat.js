@@ -146,3 +146,35 @@ export function patchIp2RegionIPv4Only(walineRequire) {
     console.warn('[waline-eo] failed to apply ip2region IPv4-only patch:', err?.message || err);
   }
 }
+
+export function patchSecureDomainsLeak(walineRequire) {
+  try {
+    const BaseLogic = walineRequire('./src/logic/base.js');
+    const proto = BaseLogic?.prototype;
+    if (
+      !proto ||
+      typeof proto.referrerCheck !== 'function' ||
+      proto.referrerCheck.__walineEoPatched
+    ) {
+      return;
+    }
+
+    const origReferrerCheck = proto.referrerCheck;
+    function safeReferrerCheck(...args) {
+      const domains = typeof this.config === 'function' ? this.config('secureDomains') : null;
+      const origLen = Array.isArray(domains) ? domains.length : -1;
+      try {
+        return origReferrerCheck.apply(this, args);
+      } finally {
+        if (origLen >= 0 && Array.isArray(domains) && domains.length > origLen) {
+          domains.length = origLen;
+        }
+      }
+    }
+
+    safeReferrerCheck.__walineEoPatched = true;
+    proto.referrerCheck = safeReferrerCheck;
+  } catch (err) {
+    console.warn('[waline-eo] failed to apply secureDomains leak patch:', err?.message || err);
+  }
+}

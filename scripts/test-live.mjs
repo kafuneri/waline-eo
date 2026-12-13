@@ -231,7 +231,17 @@ async function main() {
       const data = await allowed.json();
       assert.equal(allowed.status, 200, `expected 200 with Referer, got ${allowed.status}`);
       assert.equal(data.errno, 0);
-      return 'blocked=403, allowed=200';
+
+      const uiRes = await request(origin, cookieHeader, '/ui');
+      const uiHtml = await uiRes.text();
+      assert.equal(uiRes.status, 200);
+      const sdMatch = /window\.SECURE_DOMAINS = ([^\n;]+)/.exec(uiHtml);
+      assert.ok(sdMatch, '/ui missing window.SECURE_DOMAINS');
+      const sdList = JSON.parse(sdMatch[1]);
+      assert.ok(Array.isArray(sdList) && sdList.length > 0, 'window.SECURE_DOMAINS should be a non-empty array');
+      assert.equal(sdList.includes('localhost') || sdList.includes('127.0.0.1'), false, `SECURE_DOMAINS leaked localhost/127.0.0.1: ${JSON.stringify(sdList)}`);
+      assert.equal(new Set(sdList).size, sdList.length, `SECURE_DOMAINS contains duplicates: ${JSON.stringify(sdList)}`);
+      return `blocked=403, allowed=200, domains=${JSON.stringify(sdList)}`;
     });
   }
 

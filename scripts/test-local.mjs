@@ -568,6 +568,7 @@ try {
         SITE_URL: 'https://blog.kafuchino.top',
         DISABLE_REGION: 'false',
         MARKDOWN_TEX: 'katex',
+        SECURE_DOMAINS: 'blog.kafuchino.top,waline-eo-test.edgeone.run',
       },
     };
     app(req, res);
@@ -583,7 +584,13 @@ try {
     assert.equal(healthJson.ok, true);
     assert.equal(healthJson.storage, 'makers-pg');
 
-    const resComments = await fetch(\`\${appBase}/api/comment?path=/&sortBy=like_desc\`);
+    const resBlocked = await fetch(\`\${appBase}/api/comment?path=/&sortBy=like_desc\`);
+    await resBlocked.arrayBuffer();
+    assert.equal(resBlocked.status, 403, 'Expected 403 without Referer when SECURE_DOMAINS is set');
+
+    const resComments = await fetch(\`\${appBase}/api/comment?path=/&sortBy=like_desc\`, {
+      headers: { Referer: 'https://blog.kafuchino.top/' },
+    });
     assert.equal(resComments.status, 200);
     const commentsJson = await resComments.json();
     assert.equal(commentsJson.errno, 0);
@@ -597,7 +604,10 @@ try {
 
     const resArticle = await fetch(\`\${appBase}/api/article\`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        Referer: 'https://blog.kafuchino.top/',
+      },
       body: JSON.stringify({ path: '/p/1' }),
     });
     assert.equal(resArticle.status, 200);
@@ -608,6 +618,14 @@ try {
       restCalls.some((c) => c.method === 'PATCH' && c.table === 'wl_counter') ||
         rpcCalls.some((c) => c.fn === 'waline_counter_change'),
       'Expected counter update via customModel',
+    );
+
+    const resUi = await fetch(\`\${appBase}/ui\`);
+    assert.equal(resUi.status, 200);
+    const uiHtml = await resUi.text();
+    assert.ok(
+      uiHtml.includes('window.SECURE_DOMAINS = ["blog.kafuchino.top","waline-eo-test.edgeone.run"];'),
+      'window.SECURE_DOMAINS mutated or unexpected after API requests',
     );
 
     console.log(JSON.stringify({ ok: true, storage: healthJson.storage, time: articleJson.data[0].time }));

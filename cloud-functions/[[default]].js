@@ -4,6 +4,7 @@ import {
   installOAuthManifestCache,
   installRuntimePolyfills,
   patchIp2RegionIPv4Only,
+  patchSecureDomainsLeak,
 } from './_lib/compat.js';
 import { avatarUrl, postSave } from './_lib/hooks.js';
 import {
@@ -112,6 +113,8 @@ function getWalineHandler(ctxEnv) {
     }
 
     runtimeState.walineHandler = Application(options);
+    // Must run after Application(options) initializes globalThis.think (BaseLogic extends think.Logic)
+    patchSecureDomainsLeak(walineRequire);
     runtimeState.storageMode = mode;
   }
 
