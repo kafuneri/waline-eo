@@ -15,7 +15,11 @@
     1. `db/01-waline-schema.sql`
     2. `db/02-waline-rpcs-query.sql`
     3. `db/03-waline-rpcs-mutate.sql`
-- **外置业务钩子**：[cloud-functions/_lib/hooks.js](cloud-functions/_lib/hooks.js)（QQ 官方机器人 Webhook 通知 + QQ 邮箱头像解析）。
+- **外置业务钩子**：[cloud-functions/_lib/hooks.js](cloud-functions/_lib/hooks.js)（可配置通用 Webhook 通知 + QQ 邮箱头像解析）
+  - `WEBHOOK_URL`：推送目标地址（可选 `WEBHOOK_TOKEN`）；
+  - `WEBHOOK_TOKEN_HEADER`：鉴权请求头名称（默认 `Authorization`）；
+  - `WEBHOOK_TOKEN_PREFIX`：鉴权令牌前缀（默认空；填 `none`/`false` 等同于无前缀，填 `Bearer` 等自动以空格拼接）；
+  - `WEBHOOK_BODY_FIELD`：JSON 消息字段名（默认 `message`）。
 - **打包优化**：[edgeone.json](edgeone.json) 外置 `@waline/vercel`、`express`、`@edgeone/makers-pg`，结合 `package.json` `overrides` + `scripts/prune-deps.mjs`，将部署包压缩至 **~56 MB / ~5,700 文件 / 0 软链接**（限 128 MB / 20,000 文件 / 单文件 25 MB）。
 
 ## 历史数据迁移（Neon / 备份 JSON → Makers PostgreSQL）

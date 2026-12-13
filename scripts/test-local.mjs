@@ -227,18 +227,42 @@ try {
     await postSave({ nick: 'Author', mail: 'AUTHOR@EXAMPLE.COM', comment: 'hi', url: '/p/1' });
     assert.equal(received.length, 0);
 
+    // 1. Default mode: Authorization header + empty prefix + message field
     await postSave({ nick: 'Alice', mail: 'alice@example.com', comment: 'Hello', url: '/p/1', status: 'approved' });
     assert.equal(received.length, 1);
-    assert.equal(received[0].headers['xapitoken'], 'smoke-only-token');
+    assert.equal(received[0].headers['authorization'], 'smoke-only-token');
+    assert.equal(received[0].headers['xapitoken'], undefined);
     assert.ok(received[0].body.message.includes('ChinoBlog 有新评论啦'));
 
+    // 2. Reply notification in default mode
     await postSave({ nick: 'Bob', mail: 'bob@example.com', comment: 'Reply', url: '/p/1', status: 'waiting' }, { nick: 'Alice' });
     assert.equal(received.length, 2);
     assert.ok(received[1].body.message.includes('ChinoBlog 有新回复啦'));
 
+    // 3. Spam notification + explicit Nginx Lua mode (xapitoken + none prefix + message)
+    process.env.WEBHOOK_TOKEN_HEADER = 'xapitoken';
+    process.env.WEBHOOK_TOKEN_PREFIX = 'none';
+    process.env.WEBHOOK_BODY_FIELD = 'message';
     await postSave({ nick: 'Spammer', mail: 'spam@example.com', comment: 'Buy now', url: '/p/1', status: 'spam' });
     assert.equal(received.length, 3);
+    assert.equal(received[2].headers['xapitoken'], 'smoke-only-token');
+    assert.equal(received[2].headers['authorization'], undefined);
     assert.ok(received[2].body.message.includes('状态: spam'));
+
+    // 4. Bearer + custom body field mode
+    process.env.WEBHOOK_TOKEN_HEADER = 'Authorization';
+    process.env.WEBHOOK_TOKEN_PREFIX = 'Bearer';
+    process.env.WEBHOOK_BODY_FIELD = 'content';
+    await postSave({ nick: 'BearerUser', mail: 'bearer@example.com', comment: 'Custom field check', url: '/p/2', status: 'approved' });
+    assert.equal(received.length, 4);
+    assert.equal(received[3].headers['authorization'], 'Bearer smoke-only-token');
+    assert.ok(received[3].body.content.includes('Custom field check'));
+
+    // 5. Tokenless mode + base64 sanitization + truncation + trailing slash dedup
+    delete process.env.WEBHOOK_TOKEN;
+    delete process.env.WEBHOOK_TOKEN_HEADER;
+    delete process.env.WEBHOOK_TOKEN_PREFIX;
+    delete process.env.WEBHOOK_BODY_FIELD;
 
     const origSiteUrl = process.env.SITE_URL;
     process.env.SITE_URL = 'https://blog.kafuchino.top/';
@@ -259,16 +283,23 @@ try {
     });
     process.env.SITE_URL = origSiteUrl;
 
-    const imgMsg = received[3].body.message;
+    assert.equal(received[4].headers['authorization'], undefined);
+    assert.equal(received[4].headers['xapitoken'], undefined);
+    const imgMsg = received[4].body.message;
     assert.ok(!imgMsg.includes('data:image/'), 'Base64 URI leaked into webhook preview');
     assert.ok(imgMsg.includes('[图片]'), 'Missing [图片] placeholder in webhook preview');
     assert.ok(imgMsg.includes('https://blog.kafuchino.top/p/base64'), 'Double slash in webhook URL');
     assert.ok(!imgMsg.includes('top//p/'), 'Unexpected double slash in webhook URL');
 
-    const longMsg = received[4].body.message;
+    const longMsg = received[5].body.message;
     assert.ok(longMsg.includes('A'.repeat(500) + '...'), 'Long webhook preview was not truncated cleanly');
     assert.ok(!longMsg.includes('A'.repeat(501)), 'Long webhook preview exceeded max length');
   } finally {
+    delete process.env.WEBHOOK_URL;
+    delete process.env.WEBHOOK_TOKEN;
+    delete process.env.WEBHOOK_TOKEN_HEADER;
+    delete process.env.WEBHOOK_TOKEN_PREFIX;
+    delete process.env.WEBHOOK_BODY_FIELD;
     await new Promise((resolve) => hookServer.close(resolve));
   }
 

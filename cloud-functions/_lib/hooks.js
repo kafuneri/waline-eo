@@ -18,11 +18,16 @@ export async function postSave(comment, pComment) {
   const authorEmail = process.env.AUTHOR_EMAIL;
   const siteName = process.env.SITE_NAME || '我的博客';
   const siteUrl = process.env.SITE_URL || 'https://example.com';
-  const webhookUrl = process.env.WEBHOOK_URL;
-  const webhookToken = process.env.WEBHOOK_TOKEN;
+  const webhookUrl = String(process.env.WEBHOOK_URL || '').trim();
+  const webhookToken = String(process.env.WEBHOOK_TOKEN || '').trim();
+  const tokenHeader = String(process.env.WEBHOOK_TOKEN_HEADER || '').trim() || 'Authorization';
+  const rawPrefix = String(process.env.WEBHOOK_TOKEN_PREFIX || '').trim();
+  const tokenPrefix =
+    !rawPrefix || ['none', 'false'].includes(rawPrefix.toLowerCase()) ? '' : rawPrefix;
+  const bodyField = String(process.env.WEBHOOK_BODY_FIELD || '').trim() || 'message';
 
-  if (!webhookUrl || !webhookToken) {
-    console.warn('Webhook 通知配置不完整，跳过发送');
+  if (!webhookUrl) {
+    console.warn('Webhook 通知地址未配置，跳过发送');
     return;
   }
 
@@ -57,17 +62,21 @@ export async function postSave(comment, pComment) {
     message += fullUrl;
   }
 
+  const headers = {
+    'Content-Type': 'application/json',
+  };
+  if (webhookToken) {
+    headers[tokenHeader] = tokenPrefix ? `${tokenPrefix} ${webhookToken}` : webhookToken;
+  }
+
   const payload = {
-    message,
+    [bodyField]: message,
   };
 
   try {
     const response = await fetch(webhookUrl, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        xapitoken: webhookToken,
-      },
+      headers,
       body: JSON.stringify(payload),
       signal: AbortSignal.timeout(8000),
     });
