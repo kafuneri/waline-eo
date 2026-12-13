@@ -30,4 +30,7 @@ npm run test:live -- --url https://waline.example.com --referer https://blog.exa
 
 # 额外执行登录 -> 发 KaTeX 测试评论 -> 立即删除闭环（凭据通过临时环境变量传入，不落盘；默认邮箱与管理员一致可避免触发博主过滤外的 QQ 推送）
 WALINE_ADMIN_EMAIL=you@example.com WALINE_ADMIN_PASSWORD=your-password npm run test:live -- --write
+
+# 写入一条带 KaTeX 与 QQ 头像的测试评论并保留（不删除，方便前往 /ui 后台或预览页查看）
+npm run test:live -- --write --keep
 ```

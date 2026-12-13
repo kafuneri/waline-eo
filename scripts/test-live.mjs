@@ -13,6 +13,7 @@ function parseArgs(argv) {
     expectSecureDomains: false,
     runs: 5,
     write: false,
+    keep: false,
     help: false,
   };
 
@@ -25,6 +26,7 @@ function parseArgs(argv) {
     else if (arg === '--expect-secure-domains') opts.expectSecureDomains = true;
     else if (arg === '--runs') opts.runs = Number(argv[++i]);
     else if (arg === '--write') opts.write = true;
+    else if (arg === '--keep') opts.keep = true;
     else if (arg === '--help' || arg === '-h') opts.help = true;
     else throw new Error(`Unknown option: ${arg}`);
   }
@@ -49,14 +51,15 @@ Options:
   --referer <url>            Optional Referer header sent on /api/* requests
   --expect-secure-domains    Assert missing Referer returns 403 and --referer returns 200
   --runs <N>                 Warm latency benchmark iterations (default: 5)
-  --write                    Run authenticated POST + KaTeX + DELETE smoke test using env:
-                             WALINE_ADMIN_EMAIL & WALINE_ADMIN_PASSWORD
-                             (optional WALINE_TEST_MAIL; defaults to WALINE_ADMIN_EMAIL)
+  --write                    Run POST + KaTeX comment test (uses WALINE_ADMIN_EMAIL & WALINE_ADMIN_PASSWORD,
+                             or guest mode when combined with --keep; optional WALINE_TEST_MAIL/NICK/PATH)
+  --keep                     Keep the comment created by --write instead of deleting it (for /ui review)
   -h, --help                 Show this help message
 
 Examples:
   npm run test:live
   npm run test:live -- --url https://waline.example.com --referer https://blog.example.com/ --expect-secure-domains
+  npm run test:live -- --write --keep
   WALINE_ADMIN_EMAIL=... WALINE_ADMIN_PASSWORD=... npm run test:live -- --write`);
 }
 
@@ -285,48 +288,96 @@ async function main() {
   });
 
   if (opts.write) {
-    await runStep('Write/KaTeX/Delete loop (--write)', async () => {
+    const stepTitle = opts.keep
+      ? 'Write/KaTeX check without cleanup (--write --keep)'
+      : 'Write/KaTeX/Delete loop (--write)';
+
+    await runStep(stepTitle, async () => {
       const email = process.env.WALINE_ADMIN_EMAIL || '';
       const password = process.env.WALINE_ADMIN_PASSWORD || '';
-      const testMail = process.env.WALINE_TEST_MAIL || email;
-      assert.ok(email && password, 'WALINE_ADMIN_EMAIL and WALINE_ADMIN_PASSWORD must be set for --write');
+      const testPath = process.env.WALINE_TEST_PATH || '/__waline_smoke__';
+      const testNick = process.env.WALINE_TEST_NICK || 'WalineEO测试';
+      const testMail = process.env.WALINE_TEST_MAIL || email || '10001@qq.com';
 
-      const loginRes = await request(origin, cookieHeader, '/api/token', {
-        method: 'POST',
-        headers: { ...apiHeaders, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email, password }),
-      });
-      const loginJson = await loginRes.json();
-      assert.equal(loginRes.status, 200);
-      assert.equal(loginJson.errno, 0, `login failed: ${loginJson.errmsg}`);
-      const token = loginJson.data?.token;
-      assert.ok(token, 'login response missing JWT token');
+      if (!opts.keep) {
+        assert.ok(email && password, 'WALINE_ADMIN_EMAIL and WALINE_ADMIN_PASSWORD must be set for --write without --keep');
+      }
+
+      let token = '';
+      let mode = 'guest';
+      if (email && password) {
+        mode = 'admin';
+        const loginRes = await request(origin, cookieHeader, '/api/token', {
+          method: 'POST',
+          headers: { ...apiHeaders, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email, password }),
+        });
+        const loginJson = await loginRes.json();
+        assert.equal(loginRes.status, 200);
+        assert.equal(loginJson.errno, 0, `login failed: ${loginJson.errmsg}`);
+        token = loginJson.data?.token || '';
+        assert.ok(token, 'login response missing JWT token');
+      }
+
+      const commentText = [
+        `EdgeOne 终端自动化测试（${new Date().toISOString()}）`,
+        '',
+        '行内公式：$E = mc^2$',
+        '',
+        '$$',
+        '\\int_0^1 x^2\\,dx = \\frac{1}{3}',
+        '$$',
+      ].join('\n');
 
       let createdId = null;
       try {
+        const createHeaders = {
+          ...apiHeaders,
+          'Content-Type': 'application/json',
+          'User-Agent': 'Mozilla/5.0 (compatible; WalineEO-SmokeTest/1.0)',
+        };
+        if (token) createHeaders.Authorization = `Bearer ${token}`;
+
         const createRes = await request(origin, cookieHeader, '/api/comment', {
           method: 'POST',
-          headers: {
-            ...apiHeaders,
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${token}`,
-          },
+          headers: createHeaders,
           body: JSON.stringify({
-            url: '/__waline_smoke__',
-            nick: 'WalineSmoke',
+            url: testPath,
+            nick: testNick,
             mail: testMail,
-            comment: 'Waline-EO smoke test $E=mc^2$',
+            link: 'https://blog.kafuchino.top',
+            comment: commentText,
           }),
         });
         const createJson = await createRes.json();
-        assert.equal(createRes.status, 200);
+        assert.equal(createRes.status, 200, `expected 200, got ${createRes.status} (${createJson?.errmsg || ''})`);
         assert.equal(createJson.errno, 0, `create comment failed: ${createJson.errmsg}`);
         createdId = createJson.data?.objectId;
         assert.ok(createdId, 'created comment missing objectId');
         assert.ok(String(createJson.data?.comment || '').includes('<math'), 'created comment missing KaTeX MathML');
-        return `objectId=${createdId}, katex=true, deleted=pending->ok`;
+
+        const qqAvatarOk = !/@qq\.com$/i.test(testMail) || String(createJson.data?.avatar || '').includes('q1.qlogo.cn');
+        assert.equal(qqAvatarOk, true, `expected QQ avatar for QQ email, got ${createJson.data?.avatar}`);
+
+        const status = createJson.data?.status || 'approved';
+        const addr = createJson.data?.addr || '(empty)';
+
+        if (opts.keep) {
+          if (status === 'approved') {
+            const q = new URLSearchParams({ path: testPath, pageSize: '5' }).toString();
+            const verifyRes = await request(origin, cookieHeader, `/api/comment?${q}`, { headers: apiHeaders });
+            const verifyJson = await verifyRes.json();
+            assert.equal(verifyRes.status, 200);
+            assert.equal(verifyJson.errno, 0);
+            const found = (verifyJson.data?.data || []).some((item) => item?.objectId === createdId);
+            assert.equal(found, true, `created comment objectId=${createdId} not found in read-back`);
+          }
+          return `mode=${mode}, objectId=${createdId}, path=${testPath}, status=${status}, katex=true, qqAvatar=${qqAvatarOk}, addr=${addr}, kept=true`;
+        }
+
+        return `mode=${mode}, objectId=${createdId}, katex=true, deleted=pending->ok`;
       } finally {
-        if (createdId !== null && createdId !== undefined) {
+        if (!opts.keep && createdId !== null && createdId !== undefined) {
           const delRes = await request(origin, cookieHeader, `/api/comment/${createdId}`, {
             method: 'DELETE',
             headers: {
