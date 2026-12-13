@@ -201,6 +201,289 @@ try {
 }
 `;
 
+const SQL_FILES = [
+  'db/01-waline-schema.sql',
+  'db/02-waline-rpcs-query.sql',
+  'db/03-waline-rpcs-mutate.sql',
+];
+
+const MAKERS_PG_SUBPROCESS_CODE = `
+import assert from 'node:assert/strict';
+import http from 'node:http';
+
+delete Promise.withResolvers;
+delete Object.groupBy;
+
+const {
+  createMakersPgModelFactory,
+  fromPgTimestamp,
+  normalizeWhere,
+  toUtcTimestamp,
+} = await import('./cloud-functions/_lib/makers-pg-storage.js');
+
+assert.equal(fromPgTimestamp('2025-05-10T10:26:35'), '2025-05-10T10:26:35.000Z');
+assert.equal(fromPgTimestamp('2025-05-10 10:26:35'), '2025-05-10T10:26:35.000Z');
+assert.equal(toUtcTimestamp(new Date('2025-05-10T10:26:35.000Z')), '2025-05-10 10:26:35');
+
+const nw = normalizeWhere({
+  rid: undefined,
+  insertedAt: ['>', new Date('2025-05-10T10:26:35.000Z')],
+  _complex: { _logic: 'or', status: ['NOT IN', ['waiting', 'spam']], user_id: 1 },
+});
+assert.equal(nw.rid, null);
+assert.deepEqual(nw.insertedAt, ['>', '2025-05-10 10:26:35']);
+assert.equal(nw._complex._logic, 'or');
+
+const rpcCalls = [];
+const restCalls = [];
+const mockComments = [
+  {
+    id: 10,
+    user_id: 1,
+    comment: 'Root **hi**',
+    insertedat: '2025-05-10T10:26:35',
+    ip: '114.114.114.114',
+    link: null,
+    mail: '10001@qq.com',
+    nick: 'Tester',
+    pid: null,
+    rid: null,
+    sticky: 1,
+    status: 'approved',
+    like: 3,
+    ua: 'Mozilla/5.0',
+    url: '/',
+    createdat: '2025-05-10T10:26:35',
+    updatedat: '2025-05-10T10:26:35',
+  },
+];
+const mockUsers = [
+  {
+    id: 1,
+    display_name: 'Admin',
+    email: 'admin@example.com',
+    password: 'hash',
+    type: 'administrator',
+    label: 'Owner',
+    url: 'https://blog.kafuchino.top',
+    avatar: null,
+    createdat: '2025-04-17T03:05:50',
+    updatedat: '2025-04-17T03:05:50',
+  },
+];
+const mockCounters = [
+  {
+    id: 1,
+    url: '/p/1',
+    time: 5,
+    createdat: '2025-04-07T07:16:04',
+    updatedat: '2025-07-26T05:17:08',
+  },
+];
+let mockCounterTime = 5;
+
+const mockPg = http.createServer((req, res) => {
+  let raw = '';
+  req.on('data', (chunk) => (raw += chunk));
+  req.on('end', () => {
+    const parsedUrl = new URL(req.url, 'http://127.0.0.1');
+    const body = raw ? JSON.parse(raw) : undefined;
+    res.setHeader('Content-Type', 'application/json');
+
+    if (parsedUrl.pathname.startsWith('/rest/v1/rpc/')) {
+      const fn = parsedUrl.pathname.slice('/rest/v1/rpc/'.length);
+      rpcCalls.push({ fn, body });
+
+      if (fn === 'waline_select') {
+        if (body.p_table === 'wl_comment') {
+          if (body.p_where?.rid?.[0] === 'IN') {
+            res.end(JSON.stringify([]));
+            return;
+          }
+          res.end(JSON.stringify(mockComments));
+          return;
+        }
+        if (body.p_table === 'wl_users') {
+          res.end(JSON.stringify(mockUsers));
+          return;
+        }
+        if (body.p_table === 'wl_counter') {
+          res.end(JSON.stringify(mockCounters));
+          return;
+        }
+        res.end(JSON.stringify([]));
+        return;
+      }
+
+      if (fn === 'waline_count') {
+        if (Array.isArray(body.p_group) && body.p_group.length > 0) {
+          res.end(JSON.stringify([{ user_id: 1, mail: '10001@qq.com', count: 1 }]));
+          return;
+        }
+        res.end(JSON.stringify(1));
+        return;
+      }
+
+      if (fn === 'waline_delete') {
+        res.end(JSON.stringify({ deleted: 1 }));
+        return;
+      }
+
+      if (fn === 'waline_counter_change') {
+        mockCounterTime += body.p_action === 'desc' ? -1 : 1;
+        res.end(JSON.stringify(mockCounterTime));
+        return;
+      }
+
+      if (fn === 'waline_comment_adjust_like') {
+        const updated = { ...mockComments[0], like: (mockComments[0].like || 0) + (body.p_delta || 0) };
+        res.end(JSON.stringify(updated));
+        return;
+      }
+
+      res.statusCode = 404;
+      res.end(JSON.stringify({ message: 'unknown rpc', code: 'PGRST202' }));
+      return;
+    }
+
+    const table = parsedUrl.pathname.slice('/rest/v1/'.length);
+    restCalls.push({ method: req.method, table, query: parsedUrl.search, body });
+
+    if (req.method === 'GET' && table === 'wl_counter') {
+      res.end(JSON.stringify([{ id: 1 }]));
+      return;
+    }
+
+    if (req.method === 'POST') {
+      res.end(JSON.stringify([{ id: 99, ...body }]));
+      return;
+    }
+
+    if (req.method === 'PATCH') {
+      const baseRow = table === 'wl_counter' ? mockCounters[0] : mockComments[0];
+      res.end(JSON.stringify([{ ...baseRow, ...body }]));
+      return;
+    }
+
+    res.statusCode = 404;
+    res.end(JSON.stringify({ message: 'not found' }));
+  });
+});
+
+await new Promise((resolve) => mockPg.listen(0, '127.0.0.1', resolve));
+const mockPort = mockPg.address().port;
+const mockPgUrl = \`http://127.0.0.1:\${mockPort}/rest/v1\`;
+
+try {
+  const modelFactory = createMakersPgModelFactory({
+    WALINE_PG_URL: mockPgUrl,
+    WALINE_PG_SECRET_KEY: 'sk_smoke_only',
+  });
+  const commentModel = modelFactory('Comment');
+  const counterModel = modelFactory('Counter');
+
+  const selected = await commentModel.select(
+    { url: '/', rid: undefined, _complex: { _logic: 'or', status: ['NOT IN', ['waiting', 'spam']], user_id: 1 } },
+    {
+      order: [
+        { field: 'sticky', direction: 'desc', nulls: 'last' },
+        { field: 'popularity', direction: 'desc', nulls: 'last' },
+      ],
+      limit: 10,
+      offset: 0,
+    },
+  );
+  assert.equal(selected.length, 1);
+  assert.equal(selected[0].objectId, 10);
+  assert.equal(selected[0].insertedAt, '2025-05-10T10:26:35.000Z');
+  assert.equal(await commentModel.count({ url: '/' }), 1);
+
+  const grouped = await commentModel.count({}, { group: ['user_id', 'mail'] });
+  assert.deepEqual(grouped, [{ user_id: 1, mail: '10001@qq.com', count: 1 }]);
+
+  const added = await commentModel.add({ comment: 'Hello', url: '/p/1', user_id: '1', pid: '' });
+  assert.equal(added.objectId, 99);
+  assert.equal(restCalls.at(-1).body.user_id, 1);
+  assert.equal(restCalls.at(-1).body.pid, null);
+
+  const updated = await commentModel.update((row) => ({ like: (row.like || 0) + 2 }), { objectId: 10 });
+  assert.equal(updated.length, 1);
+  assert.equal(updated[0].like, 5);
+
+  const adjusted = await commentModel.adjustLike(10, 1);
+  assert.equal(adjusted.like, 4);
+
+  const deleted = await commentModel.delete({ _complex: { _logic: 'or', objectId: 10, pid: 10, rid: 10 } });
+  assert.deepEqual(deleted, { deleted: 1 });
+
+  assert.equal(await counterModel.change({ path: '/p/1', type: 'time', action: 'inc' }), 6);
+
+  rpcCalls.length = 0;
+  restCalls.length = 0;
+
+  const { default: app } = await import('./cloud-functions/[[default]].js');
+  const appServer = http.createServer((req, res) => {
+    req.context = {
+      clientIp: '114.114.114.114',
+      env: {
+        WALINE_PG_URL: mockPgUrl,
+        WALINE_PG_SECRET_KEY: 'sk_smoke_only',
+        JWT_TOKEN: 'smoke_jwt_secret_0123456789abcdef',
+        SITE_NAME: 'ChinoBlog',
+        SITE_URL: 'https://blog.kafuchino.top',
+        DISABLE_REGION: 'false',
+        MARKDOWN_TEX: 'katex',
+      },
+    };
+    app(req, res);
+  });
+
+  await new Promise((resolve) => appServer.listen(0, '127.0.0.1', resolve));
+  const appBase = \`http://127.0.0.1:\${appServer.address().port}\`;
+  try {
+    const resHealth = await fetch(\`\${appBase}/healthz\`);
+    assert.equal(resHealth.status, 200);
+    assert.ok(String(resHealth.headers.get('cache-control') || '').includes('no-store'));
+    const healthJson = await resHealth.json();
+    assert.equal(healthJson.ok, true);
+    assert.equal(healthJson.storage, 'makers-pg');
+
+    const resComments = await fetch(\`\${appBase}/api/comment?path=/&sortBy=like_desc\`);
+    assert.equal(resComments.status, 200);
+    const commentsJson = await resComments.json();
+    assert.equal(commentsJson.errno, 0);
+    assert.equal(commentsJson.data.count, 1);
+    assert.equal(commentsJson.data.data[0].objectId, 10);
+
+    const popularityCall = rpcCalls.find(
+      (c) => c.fn === 'waline_select' && c.body?.p_order?.some((o) => o.field === 'popularity'),
+    );
+    assert.ok(popularityCall, 'Expected popularity sort call to waline_select RPC');
+
+    const resArticle = await fetch(\`\${appBase}/api/article\`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path: '/p/1' }),
+    });
+    assert.equal(resArticle.status, 200);
+    const articleJson = await resArticle.json();
+    assert.equal(articleJson.errno, 0);
+    assert.equal(articleJson.data[0].time, 6);
+    assert.ok(
+      restCalls.some((c) => c.method === 'PATCH' && c.table === 'wl_counter') ||
+        rpcCalls.some((c) => c.fn === 'waline_counter_change'),
+      'Expected counter update via customModel',
+    );
+
+    console.log(JSON.stringify({ ok: true, storage: healthJson.storage, time: articleJson.data[0].time }));
+  } finally {
+    await new Promise((resolve) => appServer.close(resolve));
+  }
+} finally {
+  await new Promise((resolve) => mockPg.close(resolve));
+}
+`;
+
 const STANDALONE_BOOT_CODE = `
 import assert from 'node:assert/strict';
 import http from 'node:http';
@@ -301,6 +584,34 @@ async function main() {
     assert.equal(fs.existsSync(path.join(ASSETS_DIR, 'index.html')), false, 'assets/index.html must not exist');
 
     return `${logicalMB.toFixed(2)} MB, ${stats.fileCount} files, 0 symlinks, max=${maxFileMB.toFixed(2)} MB, jsdom=${jsdomVersion}, undici=${undiciVersion}`;
+  });
+
+  await runStep('Audit Makers PG SQL scripts (size < 10,000, RLS & security)', () => {
+    const sizes = [];
+    for (const rel of SQL_FILES) {
+      const fullPath = path.join(ROOT_DIR, rel);
+      assert.equal(fs.existsSync(fullPath), true, `Missing SQL file: ${rel}`);
+      const sql = fs.readFileSync(fullPath, 'utf8');
+      assert.ok(sql.length < 10000, `${rel} is ${sql.length} chars (>= 10,000 SQL Editor limit)`);
+      assert.equal(/(^|\n)\s*(BEGIN|COMMIT|ROLLBACK)\s*;/i.test(sql), false, `${rel} has top-level transaction statement`);
+      assert.equal(/\bCREATE\s+EXTENSION\b/i.test(sql), false, `${rel} contains unsupported CREATE EXTENSION`);
+      assert.equal(/(^|\n)\s*COPY\s+/i.test(sql), false, `${rel} contains unsupported COPY command`);
+      if (rel.includes('schema')) {
+        assert.ok(sql.includes('ENABLE ROW LEVEL SECURITY'), `${rel} missing RLS enablement`);
+        assert.ok(sql.includes('FROM PUBLIC, anon, authenticated'), `${rel} missing REVOKE ALL lockdown`);
+      } else {
+        assert.ok(sql.includes('REVOKE ALL ON FUNCTION'), `${rel} missing function REVOKE`);
+        assert.ok(sql.includes('TO service_role'), `${rel} missing service_role GRANT`);
+      }
+      sizes.push(`${path.basename(rel)}=${sql.length}`);
+    }
+    return sizes.join(', ');
+  });
+
+  await runStep('Makers PG storage adapter & /healthz integration test (V8 11.3 sim)', () => {
+    const out = runCmd(process.execPath, ['--input-type=module', '-e', MAKERS_PG_SUBPROCESS_CODE]);
+    const parsed = JSON.parse(out.trim().split('\n').pop());
+    return `storage=${parsed.storage}, counterTime=${parsed.time}`;
   });
 
   await runStep('V8 11.3 simulation & entrypoint/hooks smoke test', () => {

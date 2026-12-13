@@ -11,6 +11,7 @@ function parseArgs(argv) {
     previewScript: process.env.EO_PREVIEW_SCRIPT || DEFAULT_PREVIEW_SCRIPT,
     referer: process.env.WALINE_REFERER || '',
     expectSecureDomains: false,
+    expectStorage: process.env.WALINE_EXPECT_STORAGE || '',
     runs: 5,
     write: false,
     keep: false,
@@ -24,11 +25,16 @@ function parseArgs(argv) {
     else if (arg === '--preview-script') opts.previewScript = argv[++i] || '';
     else if (arg === '--referer') opts.referer = argv[++i] || '';
     else if (arg === '--expect-secure-domains') opts.expectSecureDomains = true;
+    else if (arg === '--expect-storage') opts.expectStorage = argv[++i] || '';
     else if (arg === '--runs') opts.runs = Number(argv[++i]);
     else if (arg === '--write') opts.write = true;
     else if (arg === '--keep') opts.keep = true;
     else if (arg === '--help' || arg === '-h') opts.help = true;
     else throw new Error(`Unknown option: ${arg}`);
+  }
+
+  if (opts.expectStorage && !['makers-pg', 'neon'].includes(opts.expectStorage)) {
+    throw new Error(`Invalid --expect-storage: ${opts.expectStorage} (expected makers-pg or neon)`);
   }
 
   if (!Number.isInteger(opts.runs) || opts.runs < 1 || opts.runs > 50) {
@@ -50,6 +56,7 @@ Options:
   --preview-script <path>    Path to eo-preview.py (default: ${DEFAULT_PREVIEW_SCRIPT})
   --referer <url>            Optional Referer header sent on /api/* requests
   --expect-secure-domains    Assert missing Referer returns 403 and --referer returns 200
+  --expect-storage <mode>    Assert /healthz reports storage=makers-pg or neon
   --runs <N>                 Warm latency benchmark iterations (default: 5)
   --write                    Run POST + KaTeX comment test (uses WALINE_ADMIN_EMAIL & WALINE_ADMIN_PASSWORD,
                              or guest mode when combined with --keep; optional WALINE_TEST_MAIL/NICK/PATH)
@@ -166,6 +173,18 @@ async function main() {
     return `version=${version}`;
   });
 
+  await runStep('GET /healthz (healthcheck & keepalive endpoint)', async () => {
+    const res = await request(origin, cookieHeader, '/healthz');
+    const json = await res.json();
+    assert.equal(res.status, 200, `expected 200, got ${res.status} (${json?.error || ''})`);
+    assert.equal(json.ok, true);
+    assert.ok(String(res.headers.get('cache-control') || '').includes('no-store'), 'missing no-store Cache-Control');
+    if (opts.expectStorage) {
+      assert.equal(json.storage, opts.expectStorage, `expected storage=${opts.expectStorage}, got ${json.storage}`);
+    }
+    return `storage=${json.storage}${json.dbLatencyMs != null ? `, dbLatency=${json.dbLatencyMs}ms` : ''}`;
+  });
+
   await runStep('GET /robots.txt (static asset)', async () => {
     const res = await request(origin, cookieHeader, '/robots.txt');
     const text = await res.text();
@@ -231,6 +250,18 @@ async function main() {
     assert.equal(typeof json.data?.count, 'number');
     assert.ok(Array.isArray(json.data?.data));
     return `total=${json.data.count}, pageItems=${json.data.data.length}`;
+  });
+
+  await runStep(`GET /api/comment?path=${sampleUrl}&sortBy=like_desc (popularity sort)`, async () => {
+    const q = new URLSearchParams({ path: sampleUrl, sortBy: 'like_desc', pageSize: '5' }).toString();
+    const res = await request(origin, cookieHeader, `/api/comment?${q}`, {
+      headers: apiHeaders,
+    });
+    const json = await res.json();
+    assert.equal(res.status, 200, `expected 200, got ${res.status} (${json?.errmsg || ''})`);
+    assert.equal(json.errno, 0, `unexpected errno: ${json.errno}`);
+    assert.ok(Array.isArray(json.data?.data), 'expected data.data array');
+    return `pageItems=${json.data.data.length}`;
   });
 
   await runStep(`GET /api/article?path=${sampleUrl} (counter query)`, async () => {

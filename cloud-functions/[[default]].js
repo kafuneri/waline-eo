@@ -2,6 +2,11 @@ import express from 'express';
 import { createRequire } from 'node:module';
 import { installRuntimePolyfills, patchIp2RegionIPv4Only } from './_lib/compat.js';
 import { avatarUrl, postSave } from './_lib/hooks.js';
+import {
+  checkMakersPgHealth,
+  createMakersPgModelFactory,
+  hasMakersPgConfig,
+} from './_lib/makers-pg-storage.js';
 
 installRuntimePolyfills();
 
@@ -17,6 +22,16 @@ function firstHeaderValue(value) {
   return typeof value === 'string' ? value.trim() : '';
 }
 
+function resolveStorageMode(env = process.env) {
+  if (String(env?.WALINE_STORAGE || '').trim().toLowerCase() === 'neon') {
+    return 'neon';
+  }
+  if (hasMakersPgConfig(env)) {
+    return 'makers-pg';
+  }
+  return 'neon';
+}
+
 function syncContextEnv(ctxEnv) {
   if (ctxEnv && typeof ctxEnv === 'object') {
     for (const [key, value] of Object.entries(ctxEnv)) {
@@ -30,7 +45,20 @@ function syncContextEnv(ctxEnv) {
   }
 
   process.env.MARKDOWN_TEX ||= 'katex';
-  process.env.POSTGRES_SSL ||= 'true';
+
+  const mode = resolveStorageMode(process.env);
+  if (mode === 'makers-pg') {
+    process.env.JWT_TOKEN ||=
+      process.env.POSTGRES_PASSWORD ||
+      process.env.WALINE_PG_SECRET_KEY ||
+      process.env.MY_PG_SECRET_KEY;
+    process.env.PG_DB ||= 'makers_pg';
+    process.env.PG_PASSWORD ||= process.env.JWT_TOKEN;
+  } else {
+    process.env.POSTGRES_SSL ||= 'true';
+  }
+
+  return mode;
 }
 
 function normalizeRequestHeaders(req) {
@@ -54,7 +82,7 @@ function normalizeRequestHeaders(req) {
 }
 
 function getWalineHandler(ctxEnv) {
-  syncContextEnv(ctxEnv);
+  const mode = syncContextEnv(ctxEnv);
 
   if (!walineHandler) {
     const rootRequire = createRequire(import.meta.url);
@@ -64,15 +92,50 @@ function getWalineHandler(ctxEnv) {
     patchIp2RegionIPv4Only(walineRequire);
 
     const Application = rootRequire('@waline/vercel');
-    walineHandler = Application({
+    const options = {
       plugins: [],
       postSave,
       avatarUrl,
-    });
+    };
+
+    if (mode === 'makers-pg') {
+      options.model = createMakersPgModelFactory(process.env);
+    }
+
+    walineHandler = Application(options);
   }
 
   return walineHandler;
 }
+
+app.get('/healthz', async (req, res) => {
+  const mode = syncContextEnv(req.context?.env);
+  res.set('Cache-Control', 'no-store');
+
+  if (mode === 'makers-pg') {
+    try {
+      const health = await checkMakersPgHealth(process.env);
+      res.status(200).json({
+        ok: true,
+        storage: 'makers-pg',
+        dbLatencyMs: health.latencyMs,
+      });
+    } catch (err) {
+      console.error('[waline-eo] healthz failed:', err?.code || err?.message || err);
+      res.status(503).json({
+        ok: false,
+        storage: 'makers-pg',
+        error: err?.code || 'db_error',
+      });
+    }
+    return;
+  }
+
+  res.status(200).json({
+    ok: true,
+    storage: 'neon',
+  });
+});
 
 app.use(async (req, res, next) => {
   try {
