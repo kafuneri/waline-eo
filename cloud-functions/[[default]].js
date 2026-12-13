@@ -1,6 +1,10 @@
 import express from 'express';
 import { createRequire } from 'node:module';
-import { installRuntimePolyfills, patchIp2RegionIPv4Only } from './_lib/compat.js';
+import {
+  installOAuthManifestCache,
+  installRuntimePolyfills,
+  patchIp2RegionIPv4Only,
+} from './_lib/compat.js';
 import { avatarUrl, postSave } from './_lib/hooks.js';
 import {
   checkMakersPgHealth,
@@ -9,11 +13,16 @@ import {
 } from './_lib/makers-pg-storage.js';
 
 installRuntimePolyfills();
+installOAuthManifestCache();
 
 const app = express();
 app.disable('x-powered-by');
 
-let walineHandler = null;
+const RUNTIME_STATE_KEY = Symbol.for('waline-eo.runtime.state');
+const runtimeState = (globalThis[RUNTIME_STATE_KEY] ||= {
+  walineHandler: null,
+  storageMode: null,
+});
 
 function firstHeaderValue(value) {
   if (Array.isArray(value)) {
@@ -84,7 +93,7 @@ function normalizeRequestHeaders(req) {
 function getWalineHandler(ctxEnv) {
   const mode = syncContextEnv(ctxEnv);
 
-  if (!walineHandler) {
+  if (!runtimeState.walineHandler) {
     const rootRequire = createRequire(import.meta.url);
     const walinePkgPath = rootRequire.resolve('@waline/vercel/package.json');
     const walineRequire = createRequire(walinePkgPath);
@@ -102,10 +111,11 @@ function getWalineHandler(ctxEnv) {
       options.model = createMakersPgModelFactory(process.env);
     }
 
-    walineHandler = Application(options);
+    runtimeState.walineHandler = Application(options);
+    runtimeState.storageMode = mode;
   }
 
-  return walineHandler;
+  return runtimeState.walineHandler;
 }
 
 app.get('/healthz', async (req, res) => {

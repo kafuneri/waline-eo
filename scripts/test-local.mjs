@@ -88,7 +88,23 @@ delete Promise.withResolvers;
 delete Object.groupBy;
 
 const { default: app } = await import('./cloud-functions/[[default]].js');
+const { installOAuthManifestCache } = await import('./cloud-functions/_lib/compat.js');
 const { avatarUrl, postSave } = await import('./cloud-functions/_lib/hooks.js');
+
+const fetchAfterFirst = globalThis.fetch;
+installOAuthManifestCache();
+assert.equal(globalThis.fetch, fetchAfterFirst, 'installOAuthManifestCache must be idempotent');
+
+const oauthRes1 = await fetch('https://oauth.lithub.cc');
+const oauthRes2 = await fetch('https://oauth.lithub.cc/');
+assert.equal(oauthRes1.status, 200);
+assert.equal(oauthRes2.status, 200);
+assert.equal(oauthRes1.headers.get('x-waline-eo-oauth-cache'), 'static');
+assert.equal(oauthRes2.headers.get('x-waline-eo-oauth-cache'), 'static');
+const oauthJson = await oauthRes1.json();
+assert.ok(Array.isArray(oauthJson.services) && oauthJson.services.some((s) => s.name === 'github'));
+
+let activeApp = app;
 
 assert.equal(typeof Promise.withResolvers, 'function', 'Promise.withResolvers polyfill missing');
 assert.equal(typeof Object.groupBy, 'function', 'Object.groupBy polyfill missing');
@@ -113,7 +129,7 @@ const server = http.createServer((req, res) => {
       MARKDOWN_TEX: 'katex',
     },
   };
-  app(req, res);
+  activeApp(req, res);
 });
 
 await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -138,6 +154,29 @@ try {
   const htmlUi = await resUi.text();
   assert.ok(htmlUi.includes("window.serverURL = 'https://waline-eo-test.edgeone.run/api/'"), '/ui serverURL mismatch');
   assert.ok(htmlUi.includes('window.SITE_NAME = "ChinoBlog"'), '/ui SITE_NAME mismatch');
+
+  // Simulate EdgeOne per-request entrypoint re-evaluation: middleware count must stay constant (13)
+  assert.equal(globalThis.think.app.middleware.length, 13, 'unexpected initial ThinkJS middleware count');
+  for (const reloadIdx of [1, 2, 3]) {
+    const reloaded = await import(\`./cloud-functions/[[default]].js?reload=\${reloadIdx}\`);
+    activeApp = reloaded.default;
+    const tReload = performance.now();
+    const resReload = await fetch(\`\${baseUrl}/\`);
+    await resReload.text();
+    assert.equal(resReload.status, 200);
+    assert.equal(
+      globalThis.think.app.middleware.length,
+      13,
+      \`ThinkJS middleware grew after reload #\${reloadIdx}\`,
+    );
+    assert.ok(performance.now() - tReload < 1000, \`Reload #\${reloadIdx} GET / too slow\`);
+  }
+
+  const t404 = performance.now();
+  const res404 = await fetch(\`\${baseUrl}/nonexistent-404-check\`);
+  await res404.text();
+  assert.equal(res404.status, 404);
+  assert.ok(performance.now() - t404 < 500, '404 route took too long');
 
   const origLog = console.log;
   const logged = [];

@@ -1,6 +1,68 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
+const OAUTH_FETCH_PATCH_KEY = Symbol.for('waline-eo.oauth-fetch-patched');
+const DEFAULT_OAUTH_ORIGIN = 'https://oauth.lithub.cc';
+const DEFAULT_OAUTH_MANIFEST_JSON = JSON.stringify({
+  version: '1.1.0',
+  services: [
+    { name: 'github', origin: 'github.com' },
+    { name: 'weibo', origin: 'api.weibo.com' },
+    { name: 'twitter', origin: 'x.com' },
+    { name: 'facebook', origin: 'www.facebook.com' },
+    { name: 'qq', origin: 'graph.qq.com' },
+  ],
+});
+
+export function installOAuthManifestCache() {
+  if (typeof globalThis.fetch !== 'function' || globalThis[OAUTH_FETCH_PATCH_KEY]) {
+    return;
+  }
+
+  const origFetch = globalThis.fetch.bind(globalThis);
+  const cachedFetch = async function walineEoFetch(input, init) {
+    if (process.env.OAUTH_MANIFEST_CACHE !== 'false') {
+      const rawUrl =
+        typeof input === 'string'
+          ? input
+          : input instanceof URL
+            ? input.href
+            : typeof input?.url === 'string'
+              ? input.url
+              : '';
+      const method = String(
+        init?.method || (input && typeof input === 'object' ? input.method : '') || 'GET',
+      ).toUpperCase();
+
+      if (method === 'GET' && rawUrl) {
+        try {
+          const parsed = new URL(rawUrl);
+          if (
+            parsed.origin === DEFAULT_OAUTH_ORIGIN &&
+            (parsed.pathname === '/' || parsed.pathname === '') &&
+            parsed.search === ''
+          ) {
+            return new Response(DEFAULT_OAUTH_MANIFEST_JSON, {
+              status: 200,
+              headers: {
+                'content-type': 'application/json; charset=utf-8',
+                'x-waline-eo-oauth-cache': 'static',
+              },
+            });
+          }
+        } catch {
+          // Non-absolute URL; fall through to original fetch
+        }
+      }
+    }
+
+    return origFetch(input, init);
+  };
+
+  globalThis[OAUTH_FETCH_PATCH_KEY] = true;
+  globalThis.fetch = cachedFetch;
+}
+
 export function installRuntimePolyfills() {
   if (typeof Promise.withResolvers !== 'function') {
     Promise.withResolvers = function withResolvers() {

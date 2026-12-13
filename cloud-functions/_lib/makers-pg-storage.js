@@ -1,6 +1,7 @@
 import { createClient } from '@edgeone/makers-pg';
 
-const clientCache = new Map();
+const PG_CLIENT_CACHE_KEY = Symbol.for('waline-eo.makers-pg.client-cache');
+const clientCache = (globalThis[PG_CLIENT_CACHE_KEY] ||= new Map());
 
 const TABLE_MAP = {
   comment: 'wl_comment',
