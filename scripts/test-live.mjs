@@ -1,0 +1,352 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+
+const DEFAULT_PROJECT = 'waline-eo';
+const DEFAULT_PREVIEW_SCRIPT = '/opt/compilation/github-project/edgeone-makers-docs/eo-preview.py';
+
+function parseArgs(argv) {
+  const opts = {
+    url: process.env.WALINE_LIVE_URL || '',
+    project: process.env.EO_PROJECT || DEFAULT_PROJECT,
+    previewScript: process.env.EO_PREVIEW_SCRIPT || DEFAULT_PREVIEW_SCRIPT,
+    referer: process.env.WALINE_REFERER || '',
+    expectSecureDomains: false,
+    runs: 5,
+    write: false,
+    help: false,
+  };
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === '--url') opts.url = argv[++i] || '';
+    else if (arg === '--project') opts.project = argv[++i] || '';
+    else if (arg === '--preview-script') opts.previewScript = argv[++i] || '';
+    else if (arg === '--referer') opts.referer = argv[++i] || '';
+    else if (arg === '--expect-secure-domains') opts.expectSecureDomains = true;
+    else if (arg === '--runs') opts.runs = Number(argv[++i]);
+    else if (arg === '--write') opts.write = true;
+    else if (arg === '--help' || arg === '-h') opts.help = true;
+    else throw new Error(`Unknown option: ${arg}`);
+  }
+
+  if (!Number.isInteger(opts.runs) || opts.runs < 1 || opts.runs > 50) {
+    throw new Error(`Invalid --runs value: ${opts.runs} (expected integer 1..50)`);
+  }
+  if (opts.expectSecureDomains && !opts.referer) {
+    throw new Error('--expect-secure-domains requires --referer <allowed-origin-url>');
+  }
+
+  return opts;
+}
+
+function printHelp() {
+  console.log(`Usage: node scripts/test-live.mjs [options]
+
+Options:
+  --url <url>                Target URL or signed preview URL (defaults to eo-preview.py output)
+  --project <name>           EdgeOne project name for eo-preview.py (default: ${DEFAULT_PROJECT})
+  --preview-script <path>    Path to eo-preview.py (default: ${DEFAULT_PREVIEW_SCRIPT})
+  --referer <url>            Optional Referer header sent on /api/* requests
+  --expect-secure-domains    Assert missing Referer returns 403 and --referer returns 200
+  --runs <N>                 Warm latency benchmark iterations (default: 5)
+  --write                    Run authenticated POST + KaTeX + DELETE smoke test using env:
+                             WALINE_ADMIN_EMAIL & WALINE_ADMIN_PASSWORD
+                             (optional WALINE_TEST_MAIL; defaults to WALINE_ADMIN_EMAIL)
+  -h, --help                 Show this help message
+
+Examples:
+  npm run test:live
+  npm run test:live -- --url https://waline.example.com --referer https://blog.example.com/ --expect-secure-domains
+  WALINE_ADMIN_EMAIL=... WALINE_ADMIN_PASSWORD=... npm run test:live -- --write`);
+}
+
+function resolveTargetUrl(opts) {
+  if (opts.url) return opts.url;
+  const rawJson = execFileSync('python3', [opts.previewScript, opts.project, '--json'], {
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  const parsed = JSON.parse(rawJson);
+  assert.ok(parsed?.preview_url, 'eo-preview.py returned empty preview_url');
+  return parsed.preview_url;
+}
+
+async function resolveAuthCookie(rawTarget) {
+  const parsed = new URL(rawTarget);
+  const eoToken = parsed.searchParams.get('eo_token');
+  const eoTime = parsed.searchParams.get('eo_time');
+  if (!eoToken || !eoTime) {
+    return { origin: parsed.origin, cookieHeader: '' };
+  }
+
+  const res = await fetch(rawTarget, {
+    redirect: 'manual',
+    signal: AbortSignal.timeout(15000),
+  });
+  await res.arrayBuffer();
+
+  const cookiePairs = new Map();
+  const setCookies = typeof res.headers.getSetCookie === 'function' ? res.headers.getSetCookie() : [];
+  for (const item of setCookies) {
+    const firstPart = item.split(';', 1)[0];
+    const eqIdx = firstPart.indexOf('=');
+    if (eqIdx > 0) {
+      cookiePairs.set(firstPart.slice(0, eqIdx).trim(), firstPart.slice(eqIdx + 1).trim());
+    }
+  }
+  if (!cookiePairs.has('eo_token')) cookiePairs.set('eo_token', eoToken);
+  if (!cookiePairs.has('eo_time')) cookiePairs.set('eo_time', eoTime);
+
+  const cookieHeader = [...cookiePairs.entries()].map(([k, v]) => `${k}=${v}`).join('; ');
+  return { origin: parsed.origin, cookieHeader };
+}
+
+async function runStep(title, fn) {
+  const t0 = performance.now();
+  try {
+    const detail = await fn();
+    const ms = Math.round(performance.now() - t0);
+    console.log(`[PASS] ${title} (${ms} ms)${detail ? ` — ${detail}` : ''}`);
+  } catch (err) {
+    const ms = Math.round(performance.now() - t0);
+    console.error(`[FAIL] ${title} (${ms} ms): ${err?.message || err}`);
+    throw err;
+  }
+}
+
+async function request(origin, cookieHeader, reqPath, init = {}) {
+  const headers = new Headers(init.headers || {});
+  if (cookieHeader) headers.set('Cookie', cookieHeader);
+  return fetch(`${origin}${reqPath}`, {
+    ...init,
+    headers,
+    signal: init.signal || AbortSignal.timeout(15000),
+  });
+}
+
+function summarizeLatencies(samples) {
+  const sorted = [...samples].sort((a, b) => a - b);
+  const min = sorted[0];
+  const max = sorted[sorted.length - 1];
+  const p50 = sorted[Math.floor((sorted.length - 1) / 2)];
+  const avg = sorted.reduce((acc, v) => acc + v, 0) / sorted.length;
+  return {
+    min: Math.round(min),
+    p50: Math.round(p50),
+    avg: Math.round(avg),
+    max: Math.round(max),
+  };
+}
+
+async function main() {
+  const opts = parseArgs(process.argv.slice(2));
+  if (opts.help) {
+    printHelp();
+    return;
+  }
+
+  console.log('=== Waline-EO Live Automated Tests ===');
+  const rawTarget = resolveTargetUrl(opts);
+  console.log(`Target URL: ${rawTarget}`);
+
+  const { origin, cookieHeader } = await resolveAuthCookie(rawTarget);
+  const apiHeaders = opts.referer ? { Referer: opts.referer } : {};
+  let sampleUrl = '/';
+
+  await runStep('GET / (Waline entry page & version header)', async () => {
+    const res = await request(origin, cookieHeader, '/');
+    const html = await res.text();
+    assert.equal(res.status, 200, `expected 200, got ${res.status}`);
+    const version = res.headers.get('x-waline-version');
+    assert.ok(version, 'missing x-waline-version header');
+    assert.ok(html.includes('@waline/server'), 'body missing @waline/server');
+    return `version=${version}`;
+  });
+
+  await runStep('GET /robots.txt (static asset)', async () => {
+    const res = await request(origin, cookieHeader, '/robots.txt');
+    const text = await res.text();
+    assert.equal(res.status, 200);
+    assert.ok(text.includes('Disallow: /'), 'unexpected robots.txt content');
+    return `${text.length} bytes`;
+  });
+
+  await runStep('GET /favicon.ico (static asset)', async () => {
+    const res = await request(origin, cookieHeader, '/favicon.ico');
+    const buf = await res.arrayBuffer();
+    assert.equal(res.status, 200);
+    assert.ok(buf.byteLength > 0, 'favicon.ico is empty');
+    return `${buf.byteLength} bytes`;
+  });
+
+  await runStep('GET /ui (Admin dashboard serverURL & site config)', async () => {
+    const res = await request(origin, cookieHeader, '/ui');
+    const html = await res.text();
+    assert.equal(res.status, 200);
+    assert.ok(html.includes(`window.serverURL = '${origin}/api/'`), `/ui serverURL mismatch for ${origin}`);
+    assert.ok(html.includes('window.SITE_NAME = '), '/ui missing window.SITE_NAME');
+    return `serverURL=${origin}/api/`;
+  });
+
+  if (opts.expectSecureDomains) {
+    await runStep('SECURE_DOMAINS check (403 without Referer, 200 with Referer)', async () => {
+      const blocked = await request(origin, cookieHeader, '/api/comment?type=recent&count=1');
+      await blocked.arrayBuffer();
+      assert.equal(blocked.status, 403, `expected 403 without Referer, got ${blocked.status}`);
+
+      const allowed = await request(origin, cookieHeader, '/api/comment?type=recent&count=1', {
+        headers: { Referer: opts.referer },
+      });
+      const data = await allowed.json();
+      assert.equal(allowed.status, 200, `expected 200 with Referer, got ${allowed.status}`);
+      assert.equal(data.errno, 0);
+      return 'blocked=403, allowed=200';
+    });
+  }
+
+  await runStep('GET /api/comment?type=recent&count=5 (DB & ip2region)', async () => {
+    const res = await request(origin, cookieHeader, '/api/comment?type=recent&count=5', {
+      headers: apiHeaders,
+    });
+    const json = await res.json();
+    assert.equal(res.status, 200, `expected 200, got ${res.status} (${json?.errmsg || ''})`);
+    assert.equal(json.errno, 0, `unexpected errno: ${json.errno}`);
+    assert.ok(Array.isArray(json.data), 'expected data array');
+    if (json.data[0]?.url) sampleUrl = json.data[0].url;
+    const regions = [...new Set(json.data.map((item) => item?.addr).filter(Boolean))].slice(0, 5);
+    return `count=${json.data.length}, regions=[${regions.join(', ')}]`;
+  });
+
+  await runStep(`GET /api/comment?path=${sampleUrl}&pageSize=5 (list query)`, async () => {
+    const q = new URLSearchParams({ path: sampleUrl, pageSize: '5' }).toString();
+    const res = await request(origin, cookieHeader, `/api/comment?${q}`, {
+      headers: apiHeaders,
+    });
+    const json = await res.json();
+    assert.equal(res.status, 200);
+    assert.equal(json.errno, 0);
+    assert.equal(typeof json.data?.count, 'number');
+    assert.ok(Array.isArray(json.data?.data));
+    return `total=${json.data.count}, pageItems=${json.data.data.length}`;
+  });
+
+  await runStep(`GET /api/article?path=${sampleUrl} (counter query)`, async () => {
+    const q = new URLSearchParams({ path: sampleUrl }).toString();
+    const res = await request(origin, cookieHeader, `/api/article?${q}`, {
+      headers: apiHeaders,
+    });
+    const json = await res.json();
+    assert.equal(res.status, 200);
+    assert.equal(json.errno, 0);
+    assert.ok(Array.isArray(json.data));
+    return `time=${json.data[0]?.time ?? 'n/a'}`;
+  });
+
+  await runStep('OPTIONS /api/comment (CORS preflight)', async () => {
+    const res = await request(origin, cookieHeader, '/api/comment', {
+      method: 'OPTIONS',
+      headers: {
+        Origin: 'https://blog.kafuchino.top',
+        'Access-Control-Request-Method': 'GET',
+      },
+    });
+    await res.arrayBuffer();
+    assert.ok(res.status === 200 || res.status === 204, `expected 200/204, got ${res.status}`);
+    const allowOrigin = res.headers.get('access-control-allow-origin');
+    assert.ok(allowOrigin, 'missing access-control-allow-origin header');
+    return `status=${res.status}, allowOrigin=${allowOrigin}`;
+  });
+
+  await runStep('GET /api/comment with spoofed X-Forwarded-For resilience', async () => {
+    const res = await request(origin, cookieHeader, '/api/comment?type=recent&count=1', {
+      headers: { ...apiHeaders, 'X-Forwarded-For': '1.2.3.4' },
+    });
+    const json = await res.json();
+    assert.equal(res.status, 200);
+    assert.equal(json.errno, 0);
+    return 'errno=0';
+  });
+
+  await runStep(`Warm latency benchmark (${opts.runs} runs on /api/comment?type=recent&count=5)`, async () => {
+    const timings = [];
+    for (let i = 0; i < opts.runs; i += 1) {
+      const t0 = performance.now();
+      const res = await request(origin, cookieHeader, '/api/comment?type=recent&count=5', {
+        headers: apiHeaders,
+      });
+      await res.arrayBuffer();
+      const elapsed = performance.now() - t0;
+      assert.equal(res.status, 200, `run ${i + 1} failed with status ${res.status}`);
+      timings.push(elapsed);
+    }
+    const stats = summarizeLatencies(timings);
+    const series = timings.map((v) => `${Math.round(v)}ms`).join(', ');
+    return `runs=[${series}] | min=${stats.min}ms p50=${stats.p50}ms avg=${stats.avg}ms max=${stats.max}ms`;
+  });
+
+  if (opts.write) {
+    await runStep('Write/KaTeX/Delete loop (--write)', async () => {
+      const email = process.env.WALINE_ADMIN_EMAIL || '';
+      const password = process.env.WALINE_ADMIN_PASSWORD || '';
+      const testMail = process.env.WALINE_TEST_MAIL || email;
+      assert.ok(email && password, 'WALINE_ADMIN_EMAIL and WALINE_ADMIN_PASSWORD must be set for --write');
+
+      const loginRes = await request(origin, cookieHeader, '/api/token', {
+        method: 'POST',
+        headers: { ...apiHeaders, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email, password }),
+      });
+      const loginJson = await loginRes.json();
+      assert.equal(loginRes.status, 200);
+      assert.equal(loginJson.errno, 0, `login failed: ${loginJson.errmsg}`);
+      const token = loginJson.data?.token;
+      assert.ok(token, 'login response missing JWT token');
+
+      let createdId = null;
+      try {
+        const createRes = await request(origin, cookieHeader, '/api/comment', {
+          method: 'POST',
+          headers: {
+            ...apiHeaders,
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({
+            url: '/__waline_smoke__',
+            nick: 'WalineSmoke',
+            mail: testMail,
+            comment: 'Waline-EO smoke test $E=mc^2$',
+          }),
+        });
+        const createJson = await createRes.json();
+        assert.equal(createRes.status, 200);
+        assert.equal(createJson.errno, 0, `create comment failed: ${createJson.errmsg}`);
+        createdId = createJson.data?.objectId;
+        assert.ok(createdId, 'created comment missing objectId');
+        assert.ok(String(createJson.data?.comment || '').includes('<math'), 'created comment missing KaTeX MathML');
+        return `objectId=${createdId}, katex=true, deleted=pending->ok`;
+      } finally {
+        if (createdId !== null && createdId !== undefined) {
+          const delRes = await request(origin, cookieHeader, `/api/comment/${createdId}`, {
+            method: 'DELETE',
+            headers: {
+              ...apiHeaders,
+              Authorization: `Bearer ${token}`,
+            },
+          });
+          const delJson = await delRes.json();
+          assert.equal(delRes.status, 200, `cleanup DELETE failed with status ${delRes.status}`);
+          assert.equal(delJson.errno, 0, `cleanup DELETE failed: ${delJson.errmsg}`);
+        }
+      }
+    });
+  } else {
+    console.log('[SKIP] Write/Delete loop (--write not passed; production DB untouched).');
+  }
+
+  console.log('ALL LIVE TESTS PASSED.');
+}
+
+main().catch(() => {
+  process.exitCode = 1;
+});
