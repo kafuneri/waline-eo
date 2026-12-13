@@ -1,5 +1,5 @@
--- Waline-EO EdgeOne Makers PostgreSQL Schema (Part 1/2: Tables, Sequences, Indexes, RLS)
--- Execute in Makers PostgreSQL SQL Editor BEFORE db/02-waline-rpcs.sql.
+-- Waline-EO EdgeOne Makers PostgreSQL Schema (Part 1/3: Tables, Sequences, Indexes, RLS)
+-- Execute in Makers PostgreSQL SQL Editor BEFORE db/02-waline-rpcs-query.sql.
 
 CREATE SEQUENCE IF NOT EXISTS public.wl_comment_seq;
 

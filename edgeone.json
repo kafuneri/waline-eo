@@ -4,7 +4,7 @@
   "outputDirectory": "./public",
   "nodeVersion": "24.11.0",
   "cloudFunctions": {
-    "externalNodeModules": ["@waline/vercel"],
+    "externalNodeModules": ["@waline/vercel", "express", "@edgeone/makers-pg"],
     "maxDuration": 30
   }
 }

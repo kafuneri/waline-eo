@@ -92,6 +92,14 @@ const INT_COLUMNS = new Set([
 const NUMERIC_COLUMNS = new Set(['sticky']);
 const TIMESTAMP_COLUMNS = new Set(['insertedat', 'createdat', 'updatedat']);
 
+const NOT_NULL_STRING_COLUMNS = {
+  wl_comment: new Set(['status', 'ip']),
+  wl_counter: new Set(['url']),
+  wl_users: new Set(['display_name', 'email', 'password', 'type']),
+};
+
+const HEALTHZ_TIMEOUT_MS = 8000;
+
 const RETRYABLE_PG_CODES = new Set(['DATABASE_UNAVAILABLE', 'RATE_LIMIT_EXCEEDED']);
 const NON_RETRYABLE_PG_CODES = new Set([
   'API_KEY_INVALID',
@@ -355,10 +363,21 @@ function coerceColumnValue(col, val) {
   }
 
   if (NUMERIC_COLUMNS.has(col)) {
+    if (typeof val === 'boolean') {
+      return val ? 1 : null;
+    }
+    if (typeof val === 'number') {
+      return !Number.isFinite(val) || val === 0 ? null : val;
+    }
     if (typeof val === 'string') {
       const trimmed = val.trim();
-      if (trimmed === '') return null;
-      if (/^-?\d+(\.\d+)?$/.test(trimmed)) return Number(trimmed);
+      const lower = trimmed.toLowerCase();
+      if (trimmed === '' || lower === 'false') return null;
+      if (lower === 'true') return 1;
+      if (/^-?\d+(\.\d+)?$/.test(trimmed)) {
+        const num = Number(trimmed);
+        return num === 0 ? null : num;
+      }
     }
     return val;
   }
@@ -368,6 +387,7 @@ function coerceColumnValue(col, val) {
 
 export function mapRowIn(pgTable, data, { isInsert = false } = {}) {
   const allowedCols = TABLE_COLUMNS[pgTable];
+  const notNullCols = NOT_NULL_STRING_COLUMNS[pgTable];
   const out = {};
 
   if (data && typeof data === 'object') {
@@ -378,7 +398,9 @@ export function mapRowIn(pgTable, data, { isInsert = false } = {}) {
       if (!allowedCols.has(col)) continue;
 
       const coerced = coerceColumnValue(col, rawVal);
-      if (coerced !== undefined) {
+      if (coerced === null && notNullCols?.has(col)) {
+        out[col] = '';
+      } else if (coerced !== undefined) {
         out[col] = coerced;
       }
     }
@@ -386,12 +408,15 @@ export function mapRowIn(pgTable, data, { isInsert = false } = {}) {
 
   const nowTs = toUtcTimestamp(new Date());
   if (isInsert) {
-    if (pgTable === 'wl_comment' && out.insertedat === undefined) {
+    if (pgTable === 'wl_comment' && (out.insertedat === undefined || out.insertedat === null)) {
       out.insertedat = nowTs;
     }
-    if (out.createdat === undefined) out.createdat = nowTs;
-    if (out.updatedat === undefined) out.updatedat = nowTs;
-  } else if (!Object.prototype.hasOwnProperty.call(out, 'updatedat')) {
+    if (out.createdat === undefined || out.createdat === null) out.createdat = nowTs;
+    if (out.updatedat === undefined || out.updatedat === null) out.updatedat = nowTs;
+  } else if (
+    !Object.prototype.hasOwnProperty.call(out, 'updatedat') &&
+    Object.keys(out).some((k) => k !== 'id')
+  ) {
     out.updatedat = nowTs;
   }
 
@@ -406,11 +431,16 @@ export class MakersPgStorage {
 
     if (this.pgTable === 'wl_counter') {
       this.change = async ({ path, type = 'time', action = 'inc' }) => {
-        const val = await callRpcScalarOrObject(this.db, 'waline_counter_change', {
-          p_url: path,
-          p_field: type,
-          p_action: action,
-        });
+        const val = await callRpcScalarOrObject(
+          this.db,
+          'waline_counter_change',
+          {
+            p_url: path,
+            p_field: type,
+            p_action: action,
+          },
+          0,
+        );
         return Math.trunc(Number(val) || 0);
       };
     }
@@ -421,10 +451,15 @@ export class MakersPgStorage {
         if (!Number.isSafeInteger(intId) || intId <= 0) {
           return undefined;
         }
-        const row = await callRpcScalarOrObject(this.db, 'waline_comment_adjust_like', {
-          p_id: intId,
-          p_delta: Math.trunc(Number(delta) || 0),
-        });
+        const row = await callRpcScalarOrObject(
+          this.db,
+          'waline_comment_adjust_like',
+          {
+            p_id: intId,
+            p_delta: Math.trunc(Number(delta) || 0),
+          },
+          0,
+        );
         return row ? mapRowOut(row) : undefined;
       };
     }
@@ -477,7 +512,7 @@ export class MakersPgStorage {
 
   async add(data, _options = {}) {
     const payload = mapRowIn(this.pgTable, data, { isInsert: true });
-    const inserted = await execQuery(() => this.db.from(this.pgTable).insert(payload).select().single(), 1);
+    const inserted = await execQuery(() => this.db.from(this.pgTable).insert(payload).select().single(), 0);
     return mapRowOut(inserted);
   }
 
@@ -523,7 +558,21 @@ export function createMakersPgModelFactory(env = process.env, dbOverride = null)
 export async function checkMakersPgHealth(env = process.env, dbOverride = null) {
   const db = dbOverride || getMakersPgClient(env);
   const t0 = performance.now();
-  await execQuery(() => db.from('wl_counter').select('id').limit(1), 0);
+  let timer;
+  try {
+    await Promise.race([
+      execQuery(() => db.from('wl_counter').select('id').limit(1), 0),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          const err = new Error('Health check timed out');
+          err.code = 'DB_TIMEOUT';
+          reject(err);
+        }, HEALTHZ_TIMEOUT_MS);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
   return {
     ok: true,
     latencyMs: Math.round(performance.now() - t0),

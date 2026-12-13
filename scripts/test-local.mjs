@@ -204,6 +204,8 @@ try {
   assert.ok(!rendered.includes('<script'), 'XSS script tag not stripped');
 
   assert.equal(await avatarUrl({ mail: '123456@qq.com' }), 'https://q1.qlogo.cn/headimg_dl?dst_uin=123456&spec=4');
+  assert.equal(await avatarUrl({ mail: ' 123456@QQ.COM ' }), 'https://q1.qlogo.cn/headimg_dl?dst_uin=123456&spec=4');
+  assert.equal(await avatarUrl({ mail: 'abc12345@qq.com' }), undefined);
   assert.equal(await avatarUrl({ mail: 'user@example.com' }), undefined);
 
   const received = [];
@@ -222,14 +224,50 @@ try {
   process.env.WEBHOOK_TOKEN = 'smoke-only-token';
   try {
     await postSave({ nick: 'Author', mail: 'author@example.com', comment: 'hi', url: '/p/1' });
+    await postSave({ nick: 'Author', mail: 'AUTHOR@EXAMPLE.COM', comment: 'hi', url: '/p/1' });
     assert.equal(received.length, 0);
+
     await postSave({ nick: 'Alice', mail: 'alice@example.com', comment: 'Hello', url: '/p/1', status: 'approved' });
     assert.equal(received.length, 1);
     assert.equal(received[0].headers['xapitoken'], 'smoke-only-token');
     assert.ok(received[0].body.message.includes('ChinoBlog 有新评论啦'));
+
     await postSave({ nick: 'Bob', mail: 'bob@example.com', comment: 'Reply', url: '/p/1', status: 'waiting' }, { nick: 'Alice' });
     assert.equal(received.length, 2);
     assert.ok(received[1].body.message.includes('ChinoBlog 有新回复啦'));
+
+    await postSave({ nick: 'Spammer', mail: 'spam@example.com', comment: 'Buy now', url: '/p/1', status: 'spam' });
+    assert.equal(received.length, 3);
+    assert.ok(received[2].body.message.includes('状态: spam'));
+
+    const origSiteUrl = process.env.SITE_URL;
+    process.env.SITE_URL = 'https://blog.kafuchino.top/';
+    const longText = 'A'.repeat(600);
+    await postSave({
+      nick: 'ImgUser',
+      mail: 'img@example.com',
+      comment: 'Text ![](data:image/png;base64,iVBORw0KGgoAAA==) and <img src="data:image/jpeg;base64,/9j/4AAQ==" alt="pic"> end',
+      url: '/p/base64',
+      status: 'approved',
+    });
+    await postSave({
+      nick: 'LongUser',
+      mail: 'long@example.com',
+      comment: longText,
+      url: '/p/long',
+      status: 'approved',
+    });
+    process.env.SITE_URL = origSiteUrl;
+
+    const imgMsg = received[3].body.message;
+    assert.ok(!imgMsg.includes('data:image/'), 'Base64 URI leaked into webhook preview');
+    assert.ok(imgMsg.includes('[图片]'), 'Missing [图片] placeholder in webhook preview');
+    assert.ok(imgMsg.includes('https://blog.kafuchino.top/p/base64'), 'Double slash in webhook URL');
+    assert.ok(!imgMsg.includes('top//p/'), 'Unexpected double slash in webhook URL');
+
+    const longMsg = received[4].body.message;
+    assert.ok(longMsg.includes('A'.repeat(500) + '...'), 'Long webhook preview was not truncated cleanly');
+    assert.ok(!longMsg.includes('A'.repeat(501)), 'Long webhook preview exceeded max length');
   } finally {
     await new Promise((resolve) => hookServer.close(resolve));
   }
@@ -256,6 +294,7 @@ delete Object.groupBy;
 const {
   createMakersPgModelFactory,
   fromPgTimestamp,
+  mapRowIn,
   normalizeWhere,
   toUtcTimestamp,
 } = await import('./cloud-functions/_lib/makers-pg-storage.js');
@@ -263,6 +302,26 @@ const {
 assert.equal(fromPgTimestamp('2025-05-10T10:26:35'), '2025-05-10T10:26:35.000Z');
 assert.equal(fromPgTimestamp('2025-05-10 10:26:35'), '2025-05-10T10:26:35.000Z');
 assert.equal(toUtcTimestamp(new Date('2025-05-10T10:26:35.000Z')), '2025-05-10 10:26:35');
+
+assert.equal(mapRowIn('wl_comment', { sticky: true }, { isInsert: true }).sticky, 1);
+assert.equal(mapRowIn('wl_comment', { sticky: false }, { isInsert: true }).sticky, null);
+assert.equal(mapRowIn('wl_comment', { sticky: 0 }, { isInsert: true }).sticky, null);
+assert.equal(mapRowIn('wl_comment', { sticky: '0' }, { isInsert: true }).sticky, null);
+assert.equal(mapRowIn('wl_comment', { sticky: '2' }, { isInsert: true }).sticky, 2);
+
+const userRowIn = mapRowIn(
+  'wl_users',
+  { email: null, display_name: null, password: null, type: null },
+  { isInsert: true },
+);
+assert.equal(userRowIn.email, '');
+assert.equal(userRowIn.display_name, '');
+assert.equal(userRowIn.password, '');
+assert.equal(userRowIn.type, '');
+
+const commentNullIn = mapRowIn('wl_comment', { status: null, insertedAt: null }, { isInsert: true });
+assert.equal(commentNullIn.status, '');
+assert.match(commentNullIn.insertedat, /^\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}$/);
 
 const nw = normalizeWhere({
   rid: undefined,
@@ -449,6 +508,12 @@ try {
   assert.equal(updated.length, 1);
   assert.equal(updated[0].like, 5);
 
+  const patchCountBefore = restCalls.filter((c) => c.method === 'PATCH').length;
+  const noopUpdated = await commentModel.update({ nonexistentField: 'x' }, { objectId: 10 });
+  assert.equal(noopUpdated.length, 1);
+  const patchCountAfter = restCalls.filter((c) => c.method === 'PATCH').length;
+  assert.equal(patchCountAfter, patchCountBefore, 'Expected no PATCH for empty/unknown field update');
+
   const adjusted = await commentModel.adjustLike(10, 1);
   assert.equal(adjusted.like, 4);
 
@@ -606,6 +671,19 @@ async function main() {
     assert.equal(fs.existsSync(path.join(BUILT_DIR, 'node_modules/ip2region/data/ip2region_v4.xdb')), true, 'ip2region_v4.xdb missing');
     assert.equal(fs.existsSync(path.join(BUILT_DIR, 'node_modules/think-model-postgresql/package.json')), true, 'think-model-postgresql missing');
     assert.equal(fs.existsSync(path.join(BUILT_DIR, 'node_modules/pg/package.json')), true, 'pg missing');
+    assert.equal(fs.existsSync(path.join(BUILT_DIR, 'node_modules/express/package.json')), true, 'express missing from built node_modules');
+    assert.equal(fs.existsSync(path.join(BUILT_DIR, 'node_modules/@edgeone/makers-pg/package.json')), true, '@edgeone/makers-pg missing from built node_modules');
+
+    const builtEntrySrc = fs.readFileSync(path.join(BUILT_DIR, 'index.mjs'), 'utf8');
+    const entryLines = builtEntrySrc.split('\n');
+    const modStart = entryLines.findIndex((line) => line.includes('const mod_0 = (() => {'));
+    const modEnd = entryLines.findIndex((line, idx) => idx > modStart && line.includes('return stdin_default;'));
+    assert.ok(modStart >= 0 && modEnd > modStart, 'Could not locate mod_0 IIFE in built index.mjs');
+    const modLines = entryLines.slice(modStart, modEnd + 1);
+    const modSource = modLines.join('\n');
+    assert.ok(modLines.length < 1500, `Expected mod_0 < 1500 lines after externalizing express, got ${modLines.length}`);
+    assert.equal(modSource.includes('require_express'), false, 'Found inlined require_express inside mod_0');
+    assert.equal(modSource.includes('mime_db'), false, 'Found inlined mime_db inside mod_0');
 
     const builtWr = createRequire(path.join(BUILT_DIR, 'node_modules/@waline/vercel/package.json'));
     const jsdomVersion = builtWr('jsdom/package.json').version;
@@ -622,7 +700,7 @@ async function main() {
     assert.equal(fs.existsSync(path.join(ASSETS_DIR, 'favicon.ico')), true, 'assets/favicon.ico missing');
     assert.equal(fs.existsSync(path.join(ASSETS_DIR, 'index.html')), false, 'assets/index.html must not exist');
 
-    return `${logicalMB.toFixed(2)} MB, ${stats.fileCount} files, 0 symlinks, max=${maxFileMB.toFixed(2)} MB, jsdom=${jsdomVersion}, undici=${undiciVersion}`;
+    return `${logicalMB.toFixed(2)} MB, ${stats.fileCount} files, 0 symlinks, max=${maxFileMB.toFixed(2)} MB, mod_0=${modLines.length} lines, jsdom=${jsdomVersion}, undici=${undiciVersion}`;
   });
 
   await runStep('Audit Makers PG SQL scripts (size < 10,000, RLS & security)', () => {

@@ -1,3 +1,19 @@
+/** Sanitize comment text for Webhook notification preview without mutating stored content. */
+function formatCommentPreview(raw, maxLen = 500) {
+  let text = typeof raw === 'string' ? raw : '';
+  text = text
+    .replace(/!\[[^\]]*\]\(\s*data:image\/[^)]+\)/gi, '[图片]')
+    .replace(/<img\b[^>]*\bsrc=["']data:image\/[^"']+["'][^>]*>/gi, '[图片]')
+    .replace(/data:image\/[a-z0-9.+-]+;base64,[a-z0-9+/=\s]+/gi, '[图片]')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+
+  if (text.length > maxLen) {
+    return `${text.slice(0, maxLen)}...`;
+  }
+  return text;
+}
+
 export async function postSave(comment, pComment) {
   const authorEmail = process.env.AUTHOR_EMAIL;
   const siteName = process.env.SITE_NAME || '我的博客';
@@ -10,26 +26,35 @@ export async function postSave(comment, pComment) {
     return;
   }
 
-  if (authorEmail && comment?.mail === authorEmail) {
+  const normalizedAuthor = typeof authorEmail === 'string' ? authorEmail.trim().toLowerCase() : '';
+  const normalizedCommentMail =
+    typeof comment?.mail === 'string' ? comment.mail.trim().toLowerCase() : '';
+  if (normalizedAuthor && normalizedCommentMail === normalizedAuthor) {
     return;
   }
 
+  const baseSiteUrl = siteUrl.replace(/\/+$/, '');
+  const rawPath = typeof comment?.url === 'string' && comment.url ? comment.url : '/';
+  const commentPath = rawPath.startsWith('/') ? rawPath : `/${rawPath}`;
+  const fullUrl = `${baseSiteUrl}${commentPath}`;
+  const preview = formatCommentPreview(comment?.comment);
+
   let message = `💬 ${siteName} 有新评论啦\n`;
   message += `${comment.nick} 评论道:\n`;
-  message += `${comment.comment}\n`;
+  message += `${preview}\n`;
   message += `邮箱: ${comment.mail}\n`;
   message += `状态: ${comment.status || 'approved'}\n`;
   message += `仅供评论预览，查看完整内容:\n`;
-  message += `${siteUrl}${comment.url}`;
+  message += fullUrl;
 
   if (pComment) {
     message = `💬 ${siteName} 有新回复啦\n`;
     message += `${comment.nick} 回复 ${pComment.nick} 说:\n`;
-    message += `${comment.comment}\n`;
+    message += `${preview}\n`;
     message += `邮箱: ${comment.mail}\n`;
     message += `状态: ${comment.status || 'approved'}\n`;
     message += `仅供评论预览，查看完整内容:\n`;
-    message += `${siteUrl}${comment.url}`;
+    message += fullUrl;
   }
 
   const payload = {
@@ -59,11 +84,9 @@ export async function postSave(comment, pComment) {
 }
 
 export async function avatarUrl(comment) {
-  const reg = new RegExp('(\\d+)@qq\\.com$', 'i');
-  const mail = comment?.mail;
-
-  if (mail && reg.test(mail)) {
-    const qqNumber = mail.replace(/@qq\.com/i, '').toLowerCase();
-    return 'https://q1.qlogo.cn/headimg_dl?dst_uin=' + qqNumber + '&spec=4';
+  const mail = typeof comment?.mail === 'string' ? comment.mail.trim() : '';
+  const match = /^(\d+)@qq\.com$/i.exec(mail);
+  if (match) {
+    return `https://q1.qlogo.cn/headimg_dl?dst_uin=${match[1]}&spec=4`;
   }
 }

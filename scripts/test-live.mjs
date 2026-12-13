@@ -185,6 +185,15 @@ async function main() {
     return `storage=${json.storage}${json.dbLatencyMs != null ? `, dbLatency=${json.dbLatencyMs}ms` : ''}`;
   });
 
+  await runStep('HEAD /healthz (empty body & no-store)', async () => {
+    const res = await request(origin, cookieHeader, '/healthz', { method: 'HEAD' });
+    const text = await res.text();
+    assert.equal(res.status, 200, `expected 200, got ${res.status}`);
+    assert.equal(text.length, 0, 'HEAD /healthz should return empty body');
+    assert.ok(String(res.headers.get('cache-control') || '').includes('no-store'), 'missing no-store Cache-Control');
+    return 'status=200, body=0 bytes';
+  });
+
   await runStep('GET /robots.txt (static asset)', async () => {
     const res = await request(origin, cookieHeader, '/robots.txt');
     const text = await res.text();
@@ -274,6 +283,66 @@ async function main() {
     assert.equal(json.errno, 0);
     assert.ok(Array.isArray(json.data));
     return `time=${json.data[0]?.time ?? 'n/a'}`;
+  });
+
+  await runStep('GET /api/comment?type=count (multi-URL GROUP BY RPC)', async () => {
+    const q = new URLSearchParams({ url: `/,${sampleUrl},/__nonexistent_audit__` }).toString();
+    const res = await request(origin, cookieHeader, `/api/comment?type=count&${q}`, {
+      headers: apiHeaders,
+    });
+    const json = await res.json();
+    assert.equal(res.status, 200);
+    assert.equal(json.errno, 0);
+    assert.ok(Array.isArray(json.data) && json.data.length === 3, 'expected 3-element count array');
+    assert.ok(json.data.every((n) => typeof n === 'number'), 'expected numeric counts');
+    return `counts=${JSON.stringify(json.data)}`;
+  });
+
+  await runStep('GET /api/comment/rss?count=3 (RSS feed)', async () => {
+    const res = await request(origin, cookieHeader, '/api/comment/rss?count=3', {
+      headers: apiHeaders,
+    });
+    const xml = await res.text();
+    assert.equal(res.status, 200);
+    assert.ok(String(res.headers.get('content-type') || '').includes('rss+xml'), 'unexpected RSS content-type');
+    assert.ok(xml.includes('<rss'), 'missing <rss root element');
+    return `${xml.length} bytes`;
+  });
+
+  await runStep('GET /api/user?pageSize=5 (commenter leaderboard)', async () => {
+    const res = await request(origin, cookieHeader, '/api/user?pageSize=5', {
+      headers: apiHeaders,
+    });
+    const json = await res.json();
+    assert.equal(res.status, 200);
+    assert.equal(json.errno, 0);
+    assert.ok(Array.isArray(json.data), 'expected user leaderboard array');
+    return `entries=${json.data.length}`;
+  });
+
+  await runStep('PUT /api/comment/abc (invalid ID resilience, no 500)', async () => {
+    const res = await request(origin, cookieHeader, '/api/comment/abc', {
+      method: 'PUT',
+      headers: { ...apiHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ like: true }),
+    });
+    const json = await res.json();
+    assert.equal(res.status, 200);
+    assert.equal(json.errno, 0);
+    return 'errno=0';
+  });
+
+  await runStep('3x consecutive GET / (no middleware accumulation)', async () => {
+    const rootTimes = [];
+    for (let i = 0; i < 3; i += 1) {
+      const t0 = performance.now();
+      const res = await request(origin, cookieHeader, '/');
+      const html = await res.text();
+      rootTimes.push(Math.round(performance.now() - t0));
+      assert.equal(res.status, 200, `GET / #${i + 1} failed with ${res.status}`);
+      assert.ok(html.includes('@waline/server'));
+    }
+    return `runs=[${rootTimes.map((t) => `${t}ms`).join(', ')}]`;
   });
 
   await runStep('OPTIONS /api/comment (CORS preflight)', async () => {
