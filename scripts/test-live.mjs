@@ -253,6 +253,9 @@ async function main() {
     assert.equal(res.status, 200, `expected 200, got ${res.status} (${json?.errmsg || ''})`);
     assert.equal(json.errno, 0, `unexpected errno: ${json.errno}`);
     assert.ok(Array.isArray(json.data), 'expected data array');
+    if (json.data.length > 0) {
+      assert.equal('ua' in json.data[0], false, 'Anonymous comment should not expose raw ua');
+    }
     if (json.data[0]?.url) sampleUrl = json.data[0].url;
     const regions = [...new Set(json.data.map((item) => item?.addr).filter(Boolean))].slice(0, 5);
     return `count=${json.data.length}, regions=[${regions.join(', ')}]`;
@@ -340,6 +343,15 @@ async function main() {
     assert.equal(res.status, 200);
     assert.equal(json.errno, 0);
     return 'errno=0';
+  });
+
+  await runStep('GET /api/pow (PoW endpoint check, no 500)', async () => {
+    const res = await request(origin, cookieHeader, '/api/pow', {
+      headers: apiHeaders,
+    });
+    await res.arrayBuffer();
+    assert.ok(res.status === 403 || res.status === 200, `expected 403 or 200, got ${res.status}`);
+    return `status=${res.status}`;
   });
 
   await runStep('3x consecutive GET / (no middleware accumulation)', async () => {

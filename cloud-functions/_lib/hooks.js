@@ -43,21 +43,25 @@ export async function postSave(comment, pComment) {
   const commentPath = rawPath.startsWith('/') ? rawPath : `/${rawPath}`;
   const fullUrl = `${baseSiteUrl}${commentPath}`;
   const preview = formatCommentPreview(comment?.comment);
+  const nick = typeof comment?.nick === 'string' && comment.nick.trim() ? comment.nick.trim() : '匿名';
+  const mail = typeof comment?.mail === 'string' && comment.mail.trim() ? comment.mail.trim() : '(未填)';
+  const parentNick =
+    typeof pComment?.nick === 'string' && pComment.nick.trim() ? pComment.nick.trim() : '匿名';
 
   let message = `💬 ${siteName} 有新评论啦\n`;
-  message += `${comment.nick} 评论道:\n`;
+  message += `${nick} 评论道:\n`;
   message += `${preview}\n`;
-  message += `邮箱: ${comment.mail}\n`;
-  message += `状态: ${comment.status || 'approved'}\n`;
+  message += `邮箱: ${mail}\n`;
+  message += `状态: ${comment?.status || 'approved'}\n`;
   message += `仅供评论预览，查看完整内容:\n`;
   message += fullUrl;
 
   if (pComment) {
     message = `💬 ${siteName} 有新回复啦\n`;
-    message += `${comment.nick} 回复 ${pComment.nick} 说:\n`;
+    message += `${nick} 回复 ${parentNick} 说:\n`;
     message += `${preview}\n`;
-    message += `邮箱: ${comment.mail}\n`;
-    message += `状态: ${comment.status || 'approved'}\n`;
+    message += `邮箱: ${mail}\n`;
+    message += `状态: ${comment?.status || 'approved'}\n`;
     message += `仅供评论预览，查看完整内容:\n`;
     message += fullUrl;
   }
@@ -78,7 +82,7 @@ export async function postSave(comment, pComment) {
       method: 'POST',
       headers,
       body: JSON.stringify(payload),
-      signal: AbortSignal.timeout(8000),
+      signal: AbortSignal.timeout(5000),
     });
 
     if (!response.ok) {

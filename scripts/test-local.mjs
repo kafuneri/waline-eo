@@ -294,6 +294,12 @@ try {
     const longMsg = received[5].body.message;
     assert.ok(longMsg.includes('A'.repeat(500) + '...'), 'Long webhook preview was not truncated cleanly');
     assert.ok(!longMsg.includes('A'.repeat(501)), 'Long webhook preview exceeded max length');
+
+    await postSave({ comment: 'Anon check', url: '/p/anon' });
+    const anonMsg = received[6].body.message;
+    assert.ok(anonMsg.includes('匿名 评论道:'), 'Missing anonymous nick fallback in webhook preview');
+    assert.ok(anonMsg.includes('邮箱: (未填)'), 'Missing empty email fallback in webhook preview');
+    assert.ok(!anonMsg.includes('undefined'), 'Unexpected undefined literal in webhook preview');
   } finally {
     delete process.env.WEBHOOK_URL;
     delete process.env.WEBHOOK_TOKEN;
@@ -555,6 +561,7 @@ try {
 
   rpcCalls.length = 0;
   restCalls.length = 0;
+  mockCounterTime = 5;
 
   const { default: app } = await import('./cloud-functions/[[default]].js');
   const appServer = http.createServer((req, res) => {
@@ -596,6 +603,11 @@ try {
     assert.equal(commentsJson.errno, 0);
     assert.equal(commentsJson.data.count, 1);
     assert.equal(commentsJson.data.data[0].objectId, 10);
+    assert.equal(
+      'ua' in commentsJson.data.data[0],
+      false,
+      'Anonymous comment response should not expose raw ua',
+    );
 
     const popularityCall = rpcCalls.find(
       (c) => c.fn === 'waline_select' && c.body?.p_order?.some((o) => o.field === 'popularity'),
@@ -615,9 +627,8 @@ try {
     assert.equal(articleJson.errno, 0);
     assert.equal(articleJson.data[0].time, 6);
     assert.ok(
-      restCalls.some((c) => c.method === 'PATCH' && c.table === 'wl_counter') ||
-        rpcCalls.some((c) => c.fn === 'waline_counter_change'),
-      'Expected counter update via customModel',
+      rpcCalls.some((c) => c.fn === 'waline_counter_change'),
+      'Expected counter update via atomic waline_counter_change RPC',
     );
 
     const resUi = await fetch(\`\${appBase}/ui\`);

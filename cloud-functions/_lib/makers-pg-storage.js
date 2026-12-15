@@ -98,9 +98,10 @@ const NOT_NULL_STRING_COLUMNS = {
   wl_users: new Set(['display_name', 'email', 'password', 'type']),
 };
 
+const QUERY_TIMEOUT_MS = 10000;
 const HEALTHZ_TIMEOUT_MS = 8000;
 
-const RETRYABLE_PG_CODES = new Set(['DATABASE_UNAVAILABLE', 'RATE_LIMIT_EXCEEDED']);
+const RETRYABLE_PG_CODES = new Set(['DATABASE_UNAVAILABLE', 'RATE_LIMIT_EXCEEDED', 'DB_TIMEOUT']);
 const NON_RETRYABLE_PG_CODES = new Set([
   'API_KEY_INVALID',
   'DATABASE_PERMISSION_DENIED',
@@ -207,10 +208,30 @@ function buildPgError(apiError, fallback = 'Database error') {
   return err;
 }
 
-async function withRetry(fn, retries = 1) {
+async function withTimeout(fn, timeoutMs) {
+  let timer;
+  const task = Promise.resolve().then(fn);
+  task.catch(() => {});
+  try {
+    return await Promise.race([
+      task,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          const err = new Error(`Database request timed out after ${timeoutMs}ms`);
+          err.code = 'DB_TIMEOUT';
+          reject(err);
+        }, timeoutMs);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function withRetry(fn, retries = 1, timeoutMs = QUERY_TIMEOUT_MS) {
   for (let attempt = 0; attempt <= retries; attempt += 1) {
     try {
-      return await fn();
+      return await withTimeout(fn, timeoutMs);
     } catch (err) {
       if (!isRetryablePgError(err) || attempt === retries) {
         throw err;
@@ -220,32 +241,44 @@ async function withRetry(fn, retries = 1) {
   }
 }
 
-async function execQuery(queryFactory, retries = 1) {
-  return withRetry(async () => {
-    const res = await queryFactory();
-    if (res.error) throw buildPgError(res.error, 'PostgreSQL query failed');
-    return res.data;
-  }, retries);
+async function execQuery(queryFactory, retries = 1, timeoutMs = QUERY_TIMEOUT_MS) {
+  return withRetry(
+    async () => {
+      const res = await queryFactory();
+      if (res.error) throw buildPgError(res.error, 'PostgreSQL query failed');
+      return res.data;
+    },
+    retries,
+    timeoutMs,
+  );
 }
 
-async function callRpcArray(db, fnName, args = {}, retries = 1) {
-  return withRetry(async () => {
-    const res = await db.rpc(fnName, args);
-    if (res.error) throw buildPgError(res.error, `RPC ${fnName} failed`);
-    const data = res.data;
-    if (!Array.isArray(data)) return [];
-    if (data.length === 1 && Array.isArray(data[0])) return data[0];
-    return data;
-  }, retries);
+async function callRpcArray(db, fnName, args = {}, retries = 1, timeoutMs = QUERY_TIMEOUT_MS) {
+  return withRetry(
+    async () => {
+      const res = await db.rpc(fnName, args);
+      if (res.error) throw buildPgError(res.error, `RPC ${fnName} failed`);
+      const data = res.data;
+      if (!Array.isArray(data)) return [];
+      if (data.length === 1 && Array.isArray(data[0])) return data[0];
+      return data;
+    },
+    retries,
+    timeoutMs,
+  );
 }
 
-async function callRpcScalarOrObject(db, fnName, args = {}, retries = 1) {
-  return withRetry(async () => {
-    const res = await db.rpc(fnName, args);
-    if (res.error) throw buildPgError(res.error, `RPC ${fnName} failed`);
-    const data = res.data;
-    return Array.isArray(data) ? (data[0] ?? null) : data;
-  }, retries);
+async function callRpcScalarOrObject(db, fnName, args = {}, retries = 1, timeoutMs = QUERY_TIMEOUT_MS) {
+  return withRetry(
+    async () => {
+      const res = await db.rpc(fnName, args);
+      if (res.error) throw buildPgError(res.error, `RPC ${fnName} failed`);
+      const data = res.data;
+      return Array.isArray(data) ? (data[0] ?? null) : data;
+    },
+    retries,
+    timeoutMs,
+  );
 }
 
 export function resolvePgTableName(tableName) {
@@ -558,21 +591,7 @@ export function createMakersPgModelFactory(env = process.env, dbOverride = null)
 export async function checkMakersPgHealth(env = process.env, dbOverride = null) {
   const db = dbOverride || getMakersPgClient(env);
   const t0 = performance.now();
-  let timer;
-  try {
-    await Promise.race([
-      execQuery(() => db.from('wl_counter').select('id').limit(1), 0),
-      new Promise((_, reject) => {
-        timer = setTimeout(() => {
-          const err = new Error('Health check timed out');
-          err.code = 'DB_TIMEOUT';
-          reject(err);
-        }, HEALTHZ_TIMEOUT_MS);
-      }),
-    ]);
-  } finally {
-    clearTimeout(timer);
-  }
+  await execQuery(() => db.from('wl_counter').select('id').limit(1), 0, HEALTHZ_TIMEOUT_MS);
   return {
     ok: true,
     latencyMs: Math.round(performance.now() - t0),
