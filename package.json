@@ -14,7 +14,7 @@
   },
   "dependencies": {
     "@edgeone/makers-pg": "^0.0.2",
-    "@waline/vercel": "^1.44.0",
+    "@waline/vercel": "^1.44.1",
     "express": "^5.1.0"
   },
   "overrides": {
