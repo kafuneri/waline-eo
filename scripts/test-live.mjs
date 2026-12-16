@@ -271,6 +271,10 @@ async function main() {
     assert.equal(json.errno, 0);
     assert.equal(typeof json.data?.count, 'number');
     assert.ok(Array.isArray(json.data?.data));
+    for (const root of json.data.data) {
+      assert.equal('rid' in root, false, `Root comment #${root.objectId} unexpectedly includes rid`);
+      assert.equal('pid' in root, false, `Root comment #${root.objectId} unexpectedly includes pid`);
+    }
     return `total=${json.data.count}, pageItems=${json.data.data.length}`;
   });
 
@@ -474,6 +478,8 @@ async function main() {
         const createJson = await createRes.json();
         assert.equal(createRes.status, 200, `expected 200, got ${createRes.status} (${createJson?.errmsg || ''})`);
         assert.equal(createJson.errno, 0, `create comment failed: ${createJson.errmsg}`);
+        assert.equal('rid' in createJson.data, false, 'POST root comment must omit rid');
+        assert.equal('pid' in createJson.data, false, 'POST root comment must omit pid');
         createdId = createJson.data?.objectId;
         assert.ok(createdId, 'created comment missing objectId');
         assert.ok(String(createJson.data?.comment || '').includes('<math'), 'created comment missing KaTeX MathML');

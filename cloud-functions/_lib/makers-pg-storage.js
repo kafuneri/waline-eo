@@ -354,12 +354,19 @@ function normalizeOrder(order, desc) {
     });
 }
 
+/** Omit SQL NULL columns so @waline/client checks like `!('rid' in comment)` treat root comments accurately. */
 export function mapRowOut(row) {
   if (!row || typeof row !== 'object') return row;
   const { id, insertedat, createdat, updatedat, ...rest } = row;
-  const out = { ...rest };
+  const out = {};
 
-  if (id !== undefined) {
+  for (const [key, val] of Object.entries(rest)) {
+    if (val !== null && val !== undefined) {
+      out[key] = val;
+    }
+  }
+
+  if (id !== undefined && id !== null) {
     out.objectId = id;
   }
 

@@ -431,7 +431,12 @@ const mockPg = http.createServer((req, res) => {
 
       if (fn === 'waline_select') {
         if (body.p_table === 'wl_comment') {
-          if (body.p_where?.rid?.[0] === 'IN') {
+          if (
+            body.p_where?.rid?.[0] === 'IN' ||
+            body.p_where?.comment !== undefined ||
+            body.p_where?.ip !== undefined ||
+            body.p_where?.url === '/p/new'
+          ) {
             res.end(JSON.stringify([]));
             return;
           }
@@ -490,7 +495,20 @@ const mockPg = http.createServer((req, res) => {
     }
 
     if (req.method === 'POST') {
-      res.end(JSON.stringify([{ id: 99, ...body }]));
+      res.end(
+        JSON.stringify([
+          {
+            id: 99,
+            user_id: null,
+            pid: null,
+            rid: null,
+            sticky: null,
+            link: null,
+            like: null,
+            ...body,
+          },
+        ]),
+      );
       return;
     }
 
@@ -531,6 +549,9 @@ try {
   assert.equal(selected.length, 1);
   assert.equal(selected[0].objectId, 10);
   assert.equal(selected[0].insertedAt, '2025-05-10T10:26:35.000Z');
+  assert.equal('rid' in selected[0], false, 'Root comment select() should omit null rid');
+  assert.equal('pid' in selected[0], false, 'Root comment select() should omit null pid');
+  assert.equal('link' in selected[0], false, 'Nullable null columns should be omitted');
   assert.equal(await commentModel.count({ url: '/' }), 1);
 
   const grouped = await commentModel.count({}, { group: ['user_id', 'mail'] });
@@ -538,8 +559,14 @@ try {
 
   const added = await commentModel.add({ comment: 'Hello', url: '/p/1', user_id: '1', pid: '' });
   assert.equal(added.objectId, 99);
+  assert.equal('rid' in added, false, 'Root comment add() should omit null rid for @waline/client unshift');
+  assert.equal('pid' in added, false, 'Root comment add() should omit null pid');
   assert.equal(restCalls.at(-1).body.user_id, 1);
   assert.equal(restCalls.at(-1).body.pid, null);
+
+  const replyAdded = await commentModel.add({ comment: 'Reply', url: '/p/1', pid: 10, rid: 10 });
+  assert.equal(replyAdded.rid, 10);
+  assert.equal(replyAdded.pid, 10);
 
   const updated = await commentModel.update((row) => ({ like: (row.like || 0) + 2 }), { objectId: 10 });
   assert.equal(updated.length, 1);
@@ -603,11 +630,52 @@ try {
     assert.equal(commentsJson.errno, 0);
     assert.equal(commentsJson.data.count, 1);
     assert.equal(commentsJson.data.data[0].objectId, 10);
+    assert.equal('rid' in commentsJson.data.data[0], false, 'Root comment response should omit rid');
     assert.equal(
       'ua' in commentsJson.data.data[0],
       false,
       'Anonymous comment response should not expose raw ua',
     );
+
+    const resCreateRoot = await fetch(\`\${appBase}/api/comment\`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Referer: 'https://blog.kafuchino.top/',
+      },
+      body: JSON.stringify({
+        url: '/p/new',
+        nick: 'RootUser',
+        mail: 'root@example.com',
+        comment: 'Root comment check',
+      }),
+    });
+    assert.equal(resCreateRoot.status, 200);
+    const createRootJson = await resCreateRoot.json();
+    assert.equal(createRootJson.errno, 0);
+    assert.equal('rid' in createRootJson.data, false, 'POST root comment must omit rid for immediate client render');
+    assert.equal('pid' in createRootJson.data, false, 'POST root comment must omit pid');
+
+    const resCreateReply = await fetch(\`\${appBase}/api/comment\`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Referer: 'https://blog.kafuchino.top/',
+      },
+      body: JSON.stringify({
+        url: '/p/new',
+        nick: 'ReplyUser',
+        mail: 'reply@example.com',
+        pid: 10,
+        rid: 10,
+        comment: 'Reply comment check',
+      }),
+    });
+    assert.equal(resCreateReply.status, 200);
+    const createReplyJson = await resCreateReply.json();
+    assert.equal(createReplyJson.errno, 0);
+    assert.equal(createReplyJson.data.rid, 10);
+    assert.equal(createReplyJson.data.pid, 10);
 
     const popularityCall = rpcCalls.find(
       (c) => c.fn === 'waline_select' && c.body?.p_order?.some((o) => o.field === 'popularity'),
